@@ -143,6 +143,7 @@ public final class SchedulerBridge {
         if (inPluginBootstrap || !HeadlessPaperServer.isBooted()) return;
         HEARTBEAT_COUNT.incrementAndGet();
         Boolean prevThreadState = HeadlessPaperServer.enterPrimaryThread();
+        boolean caching = org.patchbukkit.bridge.TickCache.begin();
         try {
             net.minecraft.server.dedicated.DedicatedServer server = HeadlessPaperServer.get();
             if (server != null && server.server != null) {
@@ -178,6 +179,7 @@ public final class SchedulerBridge {
         } catch (Throwable t) {
             LOGGER.log(Level.SEVERE, "Error in CraftScheduler heartbeat", t);
         } finally {
+            if (caching) org.patchbukkit.bridge.TickCache.end();
             HeadlessPaperServer.restoreThreadState(prevThreadState);
         }
     }

@@ -152,6 +152,15 @@ public final class VirtualChannelManager {
         return getOrCreateServerPlayer(uuid, name, -1);
     }
 
+    /**
+     * Whether this is a player that exists only inside Paper, such as a Citizens NPC. Pumpkin has
+     * never heard of it, so asking the host about it can only miss.
+     */
+    public boolean isPaperOnlyPlayer(net.minecraft.world.entity.Entity entity) {
+        return entity instanceof net.minecraft.server.level.ServerPlayer
+            && !serverPlayers.containsKey(entity.getUUID());
+    }
+
     public synchronized net.minecraft.server.level.ServerPlayer getOrCreateServerPlayer(
         UUID uuid,
         String name,

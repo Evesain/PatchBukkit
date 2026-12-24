@@ -340,6 +340,11 @@ pub fn dispatch_server_tick_direct(tick: i32) {
     queue_heartbeat(tick);
 }
 
+/// Strictly the thread that runs the heartbeat, unlike `is_jvm_worker_thread`.
+pub fn is_heartbeat_thread() -> bool {
+    IS_JVM_WORKER_THREAD.with(Cell::get)
+}
+
 /// Runs one tick on the JVM worker thread.
 ///
 /// Runs the full `ServerTickStartEvent` under `PRIMARY_LOCK`. When a synchronous command holds
@@ -350,6 +355,7 @@ fn run_heartbeat_on_worker(jvm: &JavaVM, tick: i32) {
     if !crate::events::handler::JVM_READY.load(Ordering::Acquire) {
         return;
     }
+    crate::java::native_callbacks::fast_path::clear_world_cache();
     // Without the class monitor (`SchedulerBridge.enterNativeMode`) the lock is what keeps the
     // heartbeat apart from events on other threads, so wait for it, unless a synchronous command
     // holds it while it waits for a scheduled task (`/pbtest all`).

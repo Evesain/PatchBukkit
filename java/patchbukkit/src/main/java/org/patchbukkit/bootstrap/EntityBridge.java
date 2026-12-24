@@ -56,6 +56,7 @@ import org.bukkit.entity.Pose;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
 import org.bukkit.util.Vector;
+import org.patchbukkit.bridge.TickCache;
 import org.patchbukkit.bridge.BridgeUtils;
 import org.patchbukkit.bridge.NativeFastPathFfi;
 import patchbukkit.bridge.NativeBridgeFfi;
@@ -615,7 +616,7 @@ public final class EntityBridge {
     public static void handleEntityTeleported(CraftEntity craftEntity, Location location) {
         if (craftEntity == null || location == null || SYNCING.get()) return;
         Entity handle = craftEntity.getHandle();
-        if (handle == null) return;
+        if (handle == null || isPaperOnly(handle)) return;
         try {
             UUID worldUuid = location.getWorld() != null ? location.getWorld().getUID() : null;
             if (NativeFastPathFfi.isInitialized()) {
@@ -641,7 +642,7 @@ public final class EntityBridge {
     public static void handleEntityVelocitySet(CraftEntity craftEntity, Vector velocity) {
         if (craftEntity == null || velocity == null || SYNCING.get()) return;
         Entity handle = craftEntity.getHandle();
-        if (handle == null) return;
+        if (handle == null || isPaperOnly(handle)) return;
         try {
             if (NativeFastPathFfi.isInitialized()) {
                 NativeFastPathFfi.setEntityVelocity(
@@ -662,13 +663,18 @@ public final class EntityBridge {
         } catch (Throwable ignored) {}
     }
 
+    private static boolean isPaperOnly(Entity handle) {
+        return org.patchbukkit.network.VirtualChannelManager.getInstance().isPaperOnlyPlayer(handle);
+    }
+
     public static void syncEntityStateFromPumpkin(CraftEntity craftEntity) {
         if (craftEntity == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         Entity handle = craftEntity.getHandle();
-        if (handle == null) return;
+        if (handle == null || isPaperOnly(handle)) return;
         // Moving an entity updates the chunk system, which only a tick thread may do. An async
         // caller (tab completion calling getLocation) reads the last synced state instead.
         if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) return;
+        if (TickCache.isSynced(handle, "state")) return;
         SYNCING.set(true);
         try {
             if (!NativeFastPathFfi.syncNmsEntityState(handle)) {
@@ -684,6 +690,7 @@ public final class EntityBridge {
                     handle.setDeltaMovement(vel.getX(), vel.getY(), vel.getZ());
                 }
             }
+            TickCache.markSynced(handle, "state");
         } catch (Throwable ignored) {
         } finally {
             SYNCING.set(false);
@@ -693,7 +700,7 @@ public final class EntityBridge {
     public static boolean isOnGroundFromPumpkin(CraftEntity craftEntity, boolean fallback) {
         if (craftEntity == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return fallback;
         Entity handle = craftEntity.getHandle();
-        if (handle == null) return fallback;
+        if (handle == null || isPaperOnly(handle)) return fallback;
         try {
             IsOnGroundResponse res = NativeBridgeFfi.isOnGround(BridgeUtils.convertUuid(handle.getUUID()));
             if (res != null) {
@@ -720,7 +727,7 @@ public final class EntityBridge {
     public static int getEntityIdFromPumpkin(CraftEntity craftEntity, int fallback) {
         if (craftEntity == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return fallback;
         Entity handle = craftEntity.getHandle();
-        if (handle == null) return fallback;
+        if (handle == null || isPaperOnly(handle)) return fallback;
         try {
             GetEntityIdResponse res = NativeBridgeFfi.getEntityId(BridgeUtils.convertUuid(handle.getUUID()));
             if (res != null && res.getEntityId() != 0) {
@@ -735,7 +742,8 @@ public final class EntityBridge {
     public static void syncEntityMetadataFromPumpkin(CraftEntity craftEntity) {
         if (craftEntity == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         Entity handle = craftEntity.getHandle();
-        if (handle == null) return;
+        if (handle == null || isPaperOnly(handle)) return;
+        if (TickCache.isSynced(handle, "metadata")) return;
         SYNCING.set(true);
         try {
             EntityMetadataResponse res = NativeBridgeFfi.getEntityMetadata(BridgeUtils.convertUuid(handle.getUUID()));
@@ -767,6 +775,7 @@ public final class EntityBridge {
             Set<String> tags = handle.entityTags();
             tags.clear();
             tags.addAll(res.getScoreboardTagsList());
+            TickCache.markSynced(handle, "metadata");
         } catch (Throwable ignored) {
         } finally {
             SYNCING.set(false);
@@ -889,7 +898,7 @@ public final class EntityBridge {
     ) {
         if (vehicle == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return fallback;
         Entity handle = vehicle.getHandle();
-        if (handle == null) return fallback;
+        if (handle == null || isPaperOnly(handle)) return fallback;
         SYNCING.set(true);
         try {
             EntityPassengersResponse res = NativeBridgeFfi.getEntityPassengers(BridgeUtils.convertUuid(handle.getUUID()));
@@ -917,7 +926,7 @@ public final class EntityBridge {
     ) {
         if (passenger == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return fallback;
         Entity handle = passenger.getHandle();
-        if (handle == null) return fallback;
+        if (handle == null || isPaperOnly(handle)) return fallback;
         SYNCING.set(true);
         try {
             EntityPassengersResponse res = NativeBridgeFfi.getEntityPassengers(BridgeUtils.convertUuid(handle.getUUID()));
@@ -1000,7 +1009,8 @@ public final class EntityBridge {
     public static void syncLivingHealthFromPumpkin(CraftLivingEntity living) {
         if (living == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         LivingEntity handle = living.getHandle();
-        if (handle == null) return;
+        if (handle == null || isPaperOnly(handle)) return;
+        if (TickCache.isSynced(handle, "health")) return;
         SYNCING.set(true);
         try {
             EntityHealthResponse res = NativeBridgeFfi.getEntityHealth(BridgeUtils.convertUuid(handle.getUUID()));
@@ -1016,6 +1026,7 @@ public final class EntityBridge {
                 }
                 setAbsorptionBypassClamp(handle, (float) Math.max(0.0, res.getAbsorption()));
             }
+            TickCache.markSynced(handle, "health");
         } catch (Throwable ignored) {
         } finally {
             SYNCING.set(false);
@@ -1127,7 +1138,8 @@ public final class EntityBridge {
     public static void syncPotionEffectsFromPumpkin(CraftLivingEntity living) {
         if (living == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         LivingEntity handle = living.getHandle();
-        if (handle == null) return;
+        if (handle == null || isPaperOnly(handle)) return;
+        if (TickCache.isSynced(handle, "effects")) return;
         SYNCING.set(true);
         try {
             GetPotionEffectsResponse res = NativeBridgeFfi.getPotionEffects(BridgeUtils.convertUuid(handle.getUUID()));
@@ -1150,6 +1162,7 @@ public final class EntityBridge {
                     ));
                 }
             }
+            TickCache.markSynced(handle, "effects");
         } catch (Throwable ignored) {
         } finally {
             SYNCING.set(false);
@@ -1247,6 +1260,7 @@ public final class EntityBridge {
         if (ownerUuid == null) return;
         Attribute attr = inst.getAttribute();
         if (attr == null) return;
+        if (TickCache.isSynced(inst, "attribute")) return;
         SYNCING.set(true);
         try {
             GetEntityAttributeResponse res = NativeBridgeFfi.getEntityAttribute(
@@ -1267,6 +1281,7 @@ public final class EntityBridge {
                 }
                 inst.addTransientModifier(new AttributeModifier(key, mod.getAmount(), protoToOperation(mod.getOperation())));
             }
+            TickCache.markSynced(inst, "attribute");
         } catch (Throwable ignored) {
         } finally {
             SYNCING.set(false);

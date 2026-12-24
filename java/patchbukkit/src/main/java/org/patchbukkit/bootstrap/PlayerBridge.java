@@ -592,7 +592,8 @@ public final class PlayerBridge {
     public static void syncPoseFromPumpkin(CraftPlayer player) {
         if (player == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         ServerPlayer sp = player.getHandle();
-        if (sp == null) return;
+        if (sp == null || org.patchbukkit.network.VirtualChannelManager.getInstance().isPaperOnlyPlayer(sp)) return;
+        if (org.patchbukkit.bridge.TickCache.isSynced(sp, "pose")) return;
         SYNCING.set(true);
         try {
             GetPlayerPoseStateResponse res = NativeBridgeFfi.getPlayerPoseState(BridgeUtils.convertUuid(sp.getUUID()));
@@ -601,6 +602,7 @@ public final class PlayerBridge {
                 sp.setSprinting(res.getIsSprinting());
                 sp.setSwimming(res.getIsSwimming());
                 sp.setSharedFlag(7, res.getIsGliding());
+                org.patchbukkit.bridge.TickCache.markSynced(sp, "pose");
             }
         } catch (Throwable ignored) {
         } finally {

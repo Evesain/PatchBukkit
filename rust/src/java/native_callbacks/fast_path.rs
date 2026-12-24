@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::{
@@ -29,20 +32,39 @@ type PacketUpcallFn = unsafe extern "C" fn(
 
 type HeartbeatUpcallFn = unsafe extern "C" fn();
 
-fn find_world_by_pair(world_msb: i64, world_lsb: i64) -> Option<WitWorld> {
+thread_local! {
+    /// World handles looked up during the current tick, so a block read does not have to fetch
+    /// the whole world list from the host again. Only the JVM worker thread fills it.
+    static WORLD_CACHE: RefCell<HashMap<uuid::Uuid, Rc<WitWorld>>> = RefCell::new(HashMap::new());
+}
+
+/// Drops the cached world handles, so an unloaded world is not kept past the tick.
+pub fn clear_world_cache() {
+    let dropped = WORLD_CACHE.with(|cache| std::mem::take(&mut *cache.borrow_mut()));
+    drop(dropped);
+}
+
+fn find_world_by_pair(world_msb: i64, world_lsb: i64) -> Option<Rc<WitWorld>> {
     let ctx = CALLBACK_CONTEXT.get()?;
     let target = uuid::Uuid::from_u64_pair(world_msb as u64, world_lsb as u64);
+    if let Some(world) = WORLD_CACHE.with(|cache| cache.borrow().get(&target).cloned()) {
+        return Some(world);
+    }
     let worlds = ctx.server.get_all_worlds();
     let mut fallback = None;
     for world in worlds {
         if from_wit_uuid(world.get_uuid()) == target {
+            let world = Rc::new(world);
+            if crate::java::jvm::worker::is_heartbeat_thread() {
+                WORLD_CACHE.with(|cache| cache.borrow_mut().insert(target, Rc::clone(&world)));
+            }
             return Some(world);
         }
         if fallback.is_none() {
             fallback = Some(world);
         }
     }
-    fallback
+    fallback.map(Rc::new)
 }
 
 /// Whether `PacketReceivedEvent` and `PacketSentEvent` have been registered with Pumpkin.

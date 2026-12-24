@@ -441,6 +441,21 @@ public final class WorldBridge {
             return Blocks.AIR.defaultBlockState();
         }
 
+        long key = pos.asLong();
+        BlockState known = org.patchbukkit.bridge.TickCache.get(level, key);
+        if (known != null) {
+            return known;
+        }
+        BlockState read = readBlockState(uuid, pos);
+        if (read == null) {
+            return Blocks.AIR.defaultBlockState();
+        }
+        org.patchbukkit.bridge.TickCache.put(level, key, read);
+        return read;
+    }
+
+    /** Asks Pumpkin for the block, or returns null if it gave no answer. */
+    private static BlockState readBlockState(UUID uuid, BlockPos pos) {
         try {
             if (NativeFastPathFfi.isInitialized()) {
                 int id = NativeFastPathFfi.getBlockStateId(uuid, pos.getX(), pos.getY(), pos.getZ());
@@ -477,7 +492,7 @@ public final class WorldBridge {
             }
         } catch (Throwable ignored) {}
 
-        return Blocks.AIR.defaultBlockState();
+        return null;
     }
 
     public static boolean setBlock(Level level, BlockPos pos, BlockState state, int flags, int updateLimit) {

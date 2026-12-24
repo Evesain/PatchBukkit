@@ -174,6 +174,15 @@ public class FfiGenerator {
         sb.append("    }\n\n");
     }
 
+    /** Whether a request can alter what a later read returns. Unknown names count as writes. */
+    private static boolean mayChangeState(String methodName) {
+        for (String prefix : new String[] {"get", "is", "has", "send", "play", "log",
+                "spawnParticle", "stopSound", "registerEvent"}) {
+            if (methodName.startsWith(prefix)) return false;
+        }
+        return true;
+    }
+
     private static void generateServiceMethod(StringBuilder sb, MethodDescriptorProto method) {
         String methodName = toCamelCase(method.getName());
         String handleName = toHandleName(method);
@@ -184,6 +193,9 @@ public class FfiGenerator {
         sb.append("(").append(inputType).append(" request) {\n");
         sb.append("        MethodHandle handle = ").append(handleName).append(";\n");
         sb.append("        if (handle == null) return null;\n");
+        if (mayChangeState(methodName)) {
+            sb.append("        org.patchbukkit.bridge.TickCache.invalidate();\n");
+        }
         sb.append("        try {\n");
         sb.append("            int serializedSize = request.getSerializedSize();\n");
         sb.append("            ScratchBuffer scratch = SCRATCH.get();\n");

@@ -242,6 +242,7 @@ public final class NativeFastPathFfi {
     public static boolean setBlockStateId(UUID worldUuid, int x, int y, int z, int stateId, boolean applyPhysics) {
         MethodHandle h = setBlockStateIdHandle;
         if (h == null || worldUuid == null) return false;
+        TickCache.invalidate();
         try {
             int res = (int) h.invokeExact(
                 worldUuid.getMostSignificantBits(),
@@ -274,6 +275,7 @@ public final class NativeFastPathFfi {
         if (h == null || entityUuid == null) return false;
         long worldMsb = worldUuid != null ? worldUuid.getMostSignificantBits() : 0L;
         long worldLsb = worldUuid != null ? worldUuid.getLeastSignificantBits() : 0L;
+        TickCache.invalidate();
         try {
             int res = (int) h.invokeExact(
                 entityUuid.getMostSignificantBits(),
@@ -298,6 +300,7 @@ public final class NativeFastPathFfi {
     public static boolean setEntityVelocity(UUID entityUuid, double vx, double vy, double vz) {
         MethodHandle h = setEntityVelocityHandle;
         if (h == null || entityUuid == null) return false;
+        TickCache.invalidate();
         try {
             int res = (int) h.invokeExact(
                 entityUuid.getMostSignificantBits(),
