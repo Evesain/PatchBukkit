@@ -1936,12 +1936,27 @@ public final class WorldBridge {
                     .build()
             );
             if (data != null && data.getSize() > 0.0) {
-                border.setCenter(data.getCenterX(), data.getCenterZ());
-                border.setSize(data.getSize());
-                border.setDamageBuffer(data.getDamageBuffer());
-                border.setDamageAmount(data.getDamagePerBlock());
-                border.setWarningTimeTicks(data.getWarningTime());
-                border.setWarningDistance(data.getWarningBlocks());
+                // Every setter broadcasts a border packet to the world, and this runs on every
+                // getter, so only values that actually changed may be written back.
+                net.minecraft.world.level.border.WorldBorder handle = border.getHandle();
+                if (handle.getCenterX() != data.getCenterX() || handle.getCenterZ() != data.getCenterZ()) {
+                    border.setCenter(data.getCenterX(), data.getCenterZ());
+                }
+                if (handle.getSize() != data.getSize()) {
+                    border.setSize(data.getSize());
+                }
+                if (handle.getSafeZone() != data.getDamageBuffer()) {
+                    border.setDamageBuffer(data.getDamageBuffer());
+                }
+                if (handle.getDamagePerBlock() != data.getDamagePerBlock()) {
+                    border.setDamageAmount(data.getDamagePerBlock());
+                }
+                if (handle.getWarningTime() != data.getWarningTime()) {
+                    border.setWarningTimeTicks(data.getWarningTime());
+                }
+                if (handle.getWarningBlocks() != data.getWarningBlocks()) {
+                    border.setWarningDistance(data.getWarningBlocks());
+                }
             }
         } catch (Throwable ignored) {
         } finally {

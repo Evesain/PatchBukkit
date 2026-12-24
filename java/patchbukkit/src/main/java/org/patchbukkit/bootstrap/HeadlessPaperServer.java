@@ -326,7 +326,13 @@ public final class HeadlessPaperServer {
 
     private static DedicatedServer doBoot(Path root, Path pluginsDir, long start) throws Exception {
 
-        OptionSet options = createOptions(root, pluginsDir);
+        // Bukkit derives a world's default key from the main level name (WorldCreator("<level-name>")
+        // is minecraft:overworld), so the shadow server must carry Pumpkin's primary world name.
+        String primaryWorld = PumpkinDedicatedServer.pumpkinPrimaryWorldName();
+        OptionSet options = createOptions(root, pluginsDir, primaryWorld);
+        if (primaryWorld != null && !primaryWorld.isBlank()) {
+            seedShadowWorldFolders(Path.of(primaryWorld).toAbsolutePath(), ((File) options.valueOf("world-dir")).toPath(), primaryWorld);
+        }
 
         org.bukkit.craftbukkit.Main.useConsole = false;
         org.bukkit.craftbukkit.Main.useJline = false;
@@ -341,7 +347,7 @@ public final class HeadlessPaperServer {
 
         File universe = (File) options.valueOf("world-dir");
         Services services = Services.create(
-            PaperServicesDiscoveryService.create(Proxy.NO_PROXY),
+            PaperServicesDiscoveryService.create(Proxy.NO_PROXY, SharedConstants.getCurrentVersion().id()),
             universe,
             root.resolve("usercache.json").toFile(),
             options
@@ -421,20 +427,24 @@ public final class HeadlessPaperServer {
             PumpkinDedicatedServer.initWorlds(server);
             server.server.enablePlugins(org.bukkit.plugin.PluginLoadOrder.POSTWORLD);
 
-            io.papermc.paper.command.brigadier.PaperCommands.INSTANCE.setValid();
-            io.papermc.paper.plugin.lifecycle.event.LifecycleEventRunner.INSTANCE.callReloadableRegistrarEvent(
-                io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents.COMMANDS,
-                io.papermc.paper.command.brigadier.PaperCommands.INSTANCE,
-                org.bukkit.plugin.Plugin.class,
-                io.papermc.paper.plugin.lifecycle.event.registrar.ReloadableRegistrarEvent.Cause.INITIAL
-            );
-            server.server.getCommandMap().registerServerAliases();
+            // Same order as Paper's MinecraftServer#initPostWorld. These steps are not essential to
+            // running plugins, so one plugin's failure is logged instead of aborting the whole boot.
+            runPostWorldStep("commands lifecycle event", () -> {
+                io.papermc.paper.command.brigadier.PaperCommands.INSTANCE.setValid();
+                io.papermc.paper.plugin.lifecycle.event.LifecycleEventRunner.INSTANCE.callReloadableRegistrarEvent(
+                    io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents.COMMANDS,
+                    io.papermc.paper.command.brigadier.PaperCommands.INSTANCE,
+                    org.bukkit.plugin.Plugin.class,
+                    io.papermc.paper.plugin.lifecycle.event.registrar.ReloadableRegistrarEvent.Cause.INITIAL
+                );
+            });
+            runPostWorldStep("server command aliases", () -> server.server.getCommandMap().registerServerAliases());
             if (server.server.getHelpMap() instanceof org.bukkit.craftbukkit.help.SimpleHelpMap simpleHelpMap) {
-                simpleHelpMap.initializeCommands();
+                runPostWorldStep("help topics", () -> initializeHelpTopics(server.server, simpleHelpMap));
             }
-            server.server.getPluginManager().callEvent(
+            runPostWorldStep("ServerLoadEvent", () -> server.server.getPluginManager().callEvent(
                 new org.bukkit.event.server.ServerLoadEvent(org.bukkit.event.server.ServerLoadEvent.LoadType.STARTUP)
-            );
+            ));
             CommandBridge.syncAll(server);
             org.patchbukkit.network.VirtualChannelManager.getInstance().refreshPacketInterceptionState();
         } finally {
@@ -449,6 +459,62 @@ public final class HeadlessPaperServer {
             (System.nanoTime() - start) / 1e9
         ));
         return server;
+    }
+
+    private static void runPostWorldStep(String name, Runnable step) {
+        try {
+            step.run();
+        } catch (Throwable t) {
+            LOGGER.log(Level.SEVERE, "[PatchBukkit] Post-world startup step '" + name + "' failed; continuing", t);
+        }
+    }
+
+    /**
+     * Builds command help topics. A plugin can register a help topic factory and then fail to
+     * enable (WorldEdit does this when its platform never initializes); its factory then throws
+     * for every command it owns. Such factories are dropped and the topics rebuilt once, so the
+     * other plugins still get their help pages.
+     */
+    static void initializeHelpTopics(CraftServer craftServer, org.bukkit.craftbukkit.help.SimpleHelpMap helpMap) {
+        try {
+            helpMap.initializeCommands();
+            return;
+        } catch (RuntimeException | LinkageError e) {
+            int removed = removeHelpTopicFactoriesOfDisabledPlugins(craftServer, helpMap);
+            if (removed == 0) throw e;
+            LOGGER.log(Level.WARNING, "[PatchBukkit] Help topic factory of a disabled plugin failed; removed "
+                + removed + " such factories and rebuilding help topics", e);
+        }
+        helpMap.clear();
+        helpMap.initializeGeneralTopics();
+        helpMap.initializeCommands();
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    static int removeHelpTopicFactoriesOfDisabledPlugins(CraftServer craftServer, org.bukkit.craftbukkit.help.SimpleHelpMap helpMap) {
+        try {
+            Field f = org.bukkit.craftbukkit.help.SimpleHelpMap.class.getDeclaredField("topicFactoryMap");
+            f.setAccessible(true);
+            java.util.Map<Class, ?> factories = (java.util.Map<Class, ?>) f.get(helpMap);
+            int before = factories.size();
+            factories.entrySet().removeIf(entry -> {
+                Object factory = entry.getValue();
+                org.bukkit.plugin.Plugin owner = owningPlugin(factory == null ? entry.getKey() : factory.getClass());
+                return owner != null && !owner.isEnabled();
+            });
+            return before - factories.size();
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            LOGGER.log(Level.FINE, "[PatchBukkit] Could not inspect help topic factories", e);
+            return 0;
+        }
+    }
+
+    private static org.bukkit.plugin.Plugin owningPlugin(Class<?> cls) {
+        ClassLoader loader = cls.getClassLoader();
+        if (loader instanceof io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader configured) {
+            return configured.getPlugin();
+        }
+        return null;
     }
 
     /**
@@ -498,12 +564,53 @@ public final class HeadlessPaperServer {
         }
     }
 
+    /**
+     * Pumpkin's {@code create_world(name)} loads {@code <primary level>/<name>}, but plugins check
+     * the Bukkit world container before they call {@code Bukkit.createWorld}. With 26.x dimension
+     * storage, the folder of world key {@code minecraft:<name>} is
+     * {@code <container>/<main level>/dimensions/minecraft/<name>}, and Multiverse refuses to
+     * autoload a world whose folder there is missing or empty ({@code WORLD_FOLDER_INVALID}).
+     * Creates that shadow folder ({@code data/} and {@code region/}, as Paper lays it out) for
+     * every Pumpkin level that has a {@code level.dat}. No chunks are copied: they stay in Pumpkin.
+     *
+     * @return the names whose shadow folder was created
+     */
+    static List<String> seedShadowWorldFolders(Path pumpkinWorlds, Path universe, String primaryWorld) {
+        List<String> seeded = new java.util.ArrayList<>();
+        if (pumpkinWorlds == null || universe == null || !Files.isDirectory(pumpkinWorlds)) return seeded;
+        Path dimensions = universe.resolve(primaryWorld).resolve("dimensions").resolve("minecraft");
+        try (var children = Files.list(pumpkinWorlds)) {
+            for (Path dir : (Iterable<Path>) children::iterator) {
+                String name = dir.getFileName().toString();
+                if (name.equals(primaryWorld) || !name.matches("[a-z0-9_.-]+")
+                        || !Files.isRegularFile(dir.resolve("level.dat"))) continue;
+                Path shadow = dimensions.resolve(name);
+                if (Files.isDirectory(shadow.resolve("data")) && Files.isDirectory(shadow.resolve("region"))) continue;
+                try {
+                    Files.createDirectories(shadow.resolve("data"));
+                    Files.createDirectories(shadow.resolve("region"));
+                    seeded.add(name);
+                    LOGGER.info("[PatchBukkit] Pumpkin world '" + name + "' can be loaded with Bukkit.createWorld (created its shadow folder)");
+                } catch (Exception e) {
+                    LOGGER.log(Level.WARNING, "[PatchBukkit] Could not create the shadow folder of Pumpkin world '" + name + "'", e);
+                }
+            }
+        } catch (Exception e) {
+            LOGGER.log(Level.WARNING, "[PatchBukkit] Could not list Pumpkin worlds in " + pumpkinWorlds, e);
+        }
+        return seeded;
+    }
+
     /** Same options as {@code org.bukkit.craftbukkit.Main}, with every path rooted in {@code root}. */
     static OptionSet createOptions(Path root) {
         return createOptions(root, root.resolve("plugins"));
     }
 
     static OptionSet createOptions(Path root, Path pluginsDir) {
+        return createOptions(root, pluginsDir, null);
+    }
+
+    static OptionSet createOptions(Path root, Path pluginsDir, String levelName) {
         OptionParser parser = new OptionParser();
         parser.acceptsAll(List.of("c", "config")).withRequiredArg().ofType(File.class)
             .defaultsTo(root.resolve("server.properties").toFile());
@@ -546,6 +653,11 @@ public final class HeadlessPaperServer {
             .defaultsTo(new File[0]);
         parser.accepts("server-name").withRequiredArg().ofType(String.class).defaultsTo("Pumpkin");
 
-        return parser.parse(Arrays.asList("--nogui", "--noconsole").toArray(new String[0]));
+        List<String> args = new java.util.ArrayList<>(List.of("--nogui", "--noconsole"));
+        if (levelName != null && !levelName.isBlank()) {
+            args.add("--level-name");
+            args.add(levelName);
+        }
+        return parser.parse(args.toArray(new String[0]));
     }
 }

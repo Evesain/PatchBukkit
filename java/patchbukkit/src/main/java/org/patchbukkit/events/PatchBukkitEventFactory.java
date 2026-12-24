@@ -67,21 +67,30 @@ public class PatchBukkitEventFactory {
             }
         }
 
+        // Inside Pumpkin the bridge's primary lock already serializes synchronous events (see
+        // SchedulerBridge.enterNativeMode); the class monitor is only for the standalone setup.
+        if (org.patchbukkit.bootstrap.SchedulerBridge.isNativeSerialized()) {
+            return fireSyncEvent(protoEvent, pluginName);
+        }
         synchronized (org.patchbukkit.bootstrap.SchedulerBridge.class) {
-            Boolean prevThreadState = org.patchbukkit.bootstrap.HeadlessPaperServer.enterPrimaryThread();
-            try {
-                org.bukkit.event.Event event = createEvent(protoEvent);
-                if (event == null) {
-                    return FireEventResponse.newBuilder().setCancelled(false).build().toByteArray();
-                }
-                if (event.isAsynchronous()) {
-                    org.patchbukkit.bootstrap.HeadlessPaperServer.enterAsyncThread();
-                }
-                dispatchEventListeners(event, pluginName);
-                return toFireEventResponse(event);
-            } finally {
-                org.patchbukkit.bootstrap.HeadlessPaperServer.restoreThreadState(prevThreadState);
+            return fireSyncEvent(protoEvent, pluginName);
+        }
+    }
+
+    private static byte[] fireSyncEvent(Event protoEvent, String pluginName) {
+        Boolean prevThreadState = org.patchbukkit.bootstrap.HeadlessPaperServer.enterPrimaryThread();
+        try {
+            org.bukkit.event.Event event = createEvent(protoEvent);
+            if (event == null) {
+                return FireEventResponse.newBuilder().setCancelled(false).build().toByteArray();
             }
+            if (event.isAsynchronous()) {
+                org.patchbukkit.bootstrap.HeadlessPaperServer.enterAsyncThread();
+            }
+            dispatchEventListeners(event, pluginName);
+            return toFireEventResponse(event);
+        } finally {
+            org.patchbukkit.bootstrap.HeadlessPaperServer.restoreThreadState(prevThreadState);
         }
     }
 
@@ -3024,7 +3033,7 @@ public class PatchBukkitEventFactory {
             int protocolVersion,
             org.bukkit.util.CachedServerIcon favicon
         ) {
-            super(client, motd, numPlayers, maxPlayers, version, protocolVersion, favicon);
+            super(client, motd, numPlayers, maxPlayers, version, protocolVersion, favicon, null);
         }
 
         @Override

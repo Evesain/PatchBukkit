@@ -31,6 +31,15 @@ pub enum JvmCommand {
     Shutdown {
         respond_to: oneshot::Sender<Result<()>>,
     },
+    /// One Bukkit scheduler tick, run on the JVM worker (Bukkit's main thread).
+    Heartbeat {
+        tick: i32,
+    },
+    /// Creates the player's `ServerPlayer` and virtual channel on the JVM worker (Bukkit's main
+    /// thread), for registrations requested from threads that do not hold `PRIMARY_LOCK`.
+    RegisterPlayer {
+        player: crate::events::handler::PlayerMeta,
+    },
     FireEvent {
         payload: JvmEventPayload,
         plugin: String,

@@ -302,18 +302,63 @@ pub fn fire_event_direct(payload: JvmEventPayload, plugin: String) -> Option<Fir
     }
 }
 
-/// Dispatches `ServerTickStartEvent` on Pumpkin's ticker thread without deadlocking when another
-/// thread currently holds `PRIMARY_LOCK` (e.g. a synchronous command awaiting an async scheduled task).
+/// Set while a [`JvmCommand::Heartbeat`] is queued, so ticks that arrive while the JVM worker is
+/// busy coalesce into one heartbeat instead of piling up in the command queue.
+static HEARTBEAT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_TICK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Queues one Bukkit scheduler heartbeat on the JVM worker thread.
 ///
-/// When `PRIMARY_LOCK` is free, runs the full `ServerTickStartEvent` under `PRIMARY_LOCK`.
-/// When `PRIMARY_LOCK` is busy, advances `SchedulerBridge.onServerTick` via the Panama FFM upcall
-/// so `CraftScheduler` continues dispatching async tasks and Pumpkin's ticker is never stalled.
-pub fn dispatch_server_tick_direct(tick: i32) {
-    LAST_TICK_HEARTBEAT_MS.store(monotonic_ms(), Ordering::Relaxed);
-    let Some(jvm) = GLOBAL_JVM.get() else {
+/// The worker thread enabled every Bukkit plugin and is Paper's `serverThread`, so it is the one
+/// thread plugins see as the main thread (FastAsyncWorldEdit captures it in its constructor and
+/// rejects queue work from any other thread). Pumpkin fires `ServerTickStartEvent` on a
+/// `native-wit-export` pool thread, so the heartbeat must not run there. Running it inline would
+/// also keep that export call open while sync tasks call back into Pumpkin, and a host call that
+/// fires another PatchBukkit event (spawning an entity fires `EntitySpawnEvent`) then waits on an
+/// export that can never start.
+fn queue_heartbeat(tick: i32) {
+    if HEARTBEAT_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(ctx) = crate::java::native_callbacks::CALLBACK_CONTEXT.get() else {
+        HEARTBEAT_PENDING.store(false, Ordering::Release);
         return;
     };
-    if let Some(_guard) = PRIMARY_LOCK.try_lock() {
+    if ctx
+        .command_tx
+        .try_send(JvmCommand::Heartbeat { tick })
+        .is_err()
+    {
+        HEARTBEAT_PENDING.store(false, Ordering::Release);
+    }
+}
+
+/// Called for Pumpkin's `ServerTickStartEvent`; hands the tick to the JVM worker thread.
+pub fn dispatch_server_tick_direct(tick: i32) {
+    LAST_TICK_HEARTBEAT_MS.store(monotonic_ms(), Ordering::Relaxed);
+    LAST_TICK.store(tick, Ordering::Relaxed);
+    queue_heartbeat(tick);
+}
+
+/// Runs one tick on the JVM worker thread.
+///
+/// Runs the full `ServerTickStartEvent` under `PRIMARY_LOCK`. When a synchronous command holds
+/// `PRIMARY_LOCK` (awaiting a scheduled task), advances `SchedulerBridge.onServerTick` via the
+/// Panama FFM upcall instead so `CraftScheduler` keeps running.
+fn run_heartbeat_on_worker(jvm: &JavaVM, tick: i32) {
+    HEARTBEAT_PENDING.store(false, Ordering::Release);
+    if !crate::events::handler::JVM_READY.load(Ordering::Acquire) {
+        return;
+    }
+    // Without the class monitor (`SchedulerBridge.enterNativeMode`) the lock is what keeps the
+    // heartbeat apart from events on other threads, so wait for it, unless a synchronous command
+    // holds it while it waits for a scheduled task (`/pbtest all`).
+    let guard = if ACTIVE_COMMANDS.load(Ordering::Acquire) == 0 {
+        Some(PRIMARY_LOCK.lock())
+    } else {
+        PRIMARY_LOCK.try_lock()
+    };
+    if let Some(_guard) = guard {
         let payload = JvmEventPayload {
             event: crate::proto::patchbukkit::events::Event {
                 data: Some(Data::ServerTickStart(
@@ -344,12 +389,8 @@ pub fn tick_scheduler_if_command_stalled() {
     if now.saturating_sub(last) < 45 {
         return;
     }
-    let Some(jvm) = GLOBAL_JVM.get() else {
-        return;
-    };
     LAST_TICK_HEARTBEAT_MS.store(now, Ordering::Relaxed);
-    ensure_thread_attached(jvm);
-    let _ = crate::java::native_callbacks::fast_path::try_dispatch_heartbeat_upcall();
+    queue_heartbeat(LAST_TICK.load(Ordering::Relaxed));
 }
 
 #[must_use]
@@ -479,6 +520,27 @@ impl JvmWorker {
                     };
 
                     let _ = respond_to.send(res);
+                }
+                JvmCommand::Heartbeat { tick } => {
+                    if let Some(jvm) = self.jvm.clone() {
+                        run_heartbeat_on_worker(&jvm, tick);
+                    } else {
+                        HEARTBEAT_PENDING.store(false, Ordering::Release);
+                    }
+                }
+                JvmCommand::RegisterPlayer { player } => {
+                    if let Some(jvm) = self.jvm.clone()
+                        && crate::events::handler::JVM_READY.load(Ordering::Acquire)
+                    {
+                        let _guard = PRIMARY_LOCK.lock();
+                        let _ = jvm.attach_current_thread(|env| -> anyhow::Result<()> {
+                            THREAD_ATTACHED.with(|flag| flag.set(true));
+                            EventManager::run_queued_registration(env, &player);
+                            Ok(())
+                        });
+                    } else {
+                        EventManager::forget_queued_registration(&player);
+                    }
                 }
                 JvmCommand::Shutdown { respond_to } => {
                     let _guard = PRIMARY_LOCK.lock();
@@ -713,6 +775,21 @@ fn boot_headless_paper(
     match call(env, runtime_dir, plugins_dir) {
         Ok(true) => {
             tracing::info!("Headless Paper server booted and plugins enabled");
+            // The fallback ticker only stands in for Pumpkin's tick in standalone tests. Inside
+            // Pumpkin, every heartbeat runs on this thread (see `queue_heartbeat`) and
+            // `PRIMARY_LOCK` serializes events instead of a Java monitor.
+            if env
+                .call_static_method(
+                    jni::jni_str!("org/patchbukkit/bootstrap/SchedulerBridge"),
+                    jni::jni_str!("enterNativeMode"),
+                    jni::jni_sig!("()V"),
+                    &[],
+                )
+                .is_err()
+            {
+                env.exception_describe();
+                env.exception_clear();
+            }
             Ok(())
         }
         Ok(false) => Err(anyhow::anyhow!("HeadlessPaperServer.boot returned false")),

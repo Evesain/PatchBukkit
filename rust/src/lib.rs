@@ -187,32 +187,64 @@ pub fn on_load_wit(context: WitContext) -> Result<(), String> {
     Ok(())
 }
 
+/// Upper bound for disabling the Bukkit plugins on shutdown. Plugins save their data in
+/// `onDisable`, so this is generous, but a stuck plugin must not keep the server from exiting.
+const DISABLE_PLUGINS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+const WORKER_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Waits for a JVM worker reply without blocking past `timeout`.
+fn wait_reply<T>(mut rx: oneshot::Receiver<T>, timeout: std::time::Duration) -> Option<T> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match rx.try_recv() {
+            Ok(value) => return Some(value),
+            Err(oneshot::error::TryRecvError::Closed) => return None,
+            Err(oneshot::error::TryRecvError::Empty) => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 pub fn on_unload_wit(_context: WitContext) -> Result<(), String> {
     crate::events::handler::JVM_READY.store(false, Ordering::Release);
     let Some(plugin) = PLUGIN_INSTANCE.get() else {
         return Ok(());
     };
 
+    tracing::info!("Disabling Bukkit plugins");
+    let started = std::time::Instant::now();
+    let (tx, rx) = oneshot::channel();
+    if let Err(e) = plugin
+        .command_tx
+        .try_send(JvmCommand::DisableAllPlugins { respond_to: tx })
     {
-        let (tx, rx) = oneshot::channel();
-        plugin
-            .command_tx
-            .blocking_send(JvmCommand::DisableAllPlugins { respond_to: tx })
-            .map_err(|e| format!("Failed to send command to disable all plugins: {e}"))?;
-        rx.blocking_recv()
-            .map_err(|e| format!("Unable to receive response from disable all plugins: {e}"))?
-            .map_err(|e| format!("Failed to disable all plugins: {e}"))?;
+        tracing::error!("Failed to queue disabling the Bukkit plugins: {e}");
+    } else {
+        match wait_reply(rx, DISABLE_PLUGINS_TIMEOUT) {
+            Some(Ok(())) => tracing::info!(
+                "Bukkit plugins disabled in {:.1}s",
+                started.elapsed().as_secs_f64()
+            ),
+            Some(Err(e)) => tracing::error!("Failed to disable the Bukkit plugins: {e:#}"),
+            None => tracing::error!(
+                "Bukkit plugins did not finish disabling within {}s; continuing shutdown without them. \
+                 The JVM worker is still busy (a plugin's onDisable or a task it waits on did not return).",
+                DISABLE_PLUGINS_TIMEOUT.as_secs()
+            ),
+        }
     }
 
+    let (tx, rx) = oneshot::channel();
+    if plugin
+        .command_tx
+        .try_send(JvmCommand::Shutdown { respond_to: tx })
+        .is_ok()
+        && wait_reply(rx, WORKER_SHUTDOWN_TIMEOUT).is_none()
     {
-        let (tx, rx) = oneshot::channel();
-        plugin
-            .command_tx
-            .blocking_send(JvmCommand::Shutdown { respond_to: tx })
-            .map_err(|e| format!("Failed to send command to shutdown: {e}"))?;
-        rx.blocking_recv()
-            .map_err(|e| format!("Unable to receive response from shutdown: {e}"))?
-            .map_err(|e| format!("Failed to shutdown: {e}"))?;
+        tracing::warn!("JVM worker did not acknowledge shutdown; leaving it to process exit");
     }
 
     Ok(())

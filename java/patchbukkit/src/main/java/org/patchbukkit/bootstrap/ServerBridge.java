@@ -436,6 +436,9 @@ public final class ServerBridge {
 
     public static UUID pushCreateWorldToPumpkin(WorldCreator creator) {
         if (creator == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return null;
+        // Paper returns the loaded world (or rejects a name/key clash) without creating anything,
+        // so Pumpkin must not create a world folder for it either.
+        if (isAlreadyLoaded(creator)) return null;
         SYNCING.set(true);
         try {
             String dim = switch (creator.environment()) {
@@ -458,6 +461,15 @@ public final class ServerBridge {
             SYNCING.set(false);
         }
         return null;
+    }
+
+    static boolean isAlreadyLoaded(WorldCreator creator) {
+        try {
+            if (Bukkit.getServer() == null) return false;
+            return Bukkit.getWorld(creator.name()) != null || Bukkit.getWorld(creator.key()) != null;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     public static void alignCreatedWorldUuid(World world, UUID pumpkinUuid) {

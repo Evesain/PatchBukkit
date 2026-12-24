@@ -17,6 +17,7 @@ public final class SchedulerBridge {
     private static final Logger LOGGER = Logger.getLogger("PatchBukkit");
     private static java.util.concurrent.ScheduledExecutorService fallbackTicker;
     private static volatile boolean inPluginBootstrap = false;
+    private static volatile boolean nativeSerialized = false;
     private static final java.util.concurrent.atomic.AtomicLong HEARTBEAT_COUNT = new java.util.concurrent.atomic.AtomicLong(0);
     private static final java.lang.reflect.Field TICK_COUNT_FIELD = resolveTickCountField();
     private static final java.lang.reflect.Method RUN_ALL_TASKS_METHOD = resolveRunAllTasksMethod();
@@ -45,6 +46,24 @@ public final class SchedulerBridge {
 
     public static void setInPluginBootstrap(boolean value) {
         inPluginBootstrap = value;
+    }
+
+    /**
+     * Called by the Rust bridge once the headless server booted inside Pumpkin. From then on the
+     * bridge's re-entrant primary lock serializes every synchronous event and every heartbeat (all
+     * heartbeats run on the JVM worker thread), and it is handed to other threads while a call into
+     * Pumpkin is in progress. The {@code SchedulerBridge} class monitor is not: an event that
+     * Pumpkin fires on another thread during such a call (spawning an entity fires
+     * {@code EntitySpawnEvent} on a native-wit-export thread) would block on it forever. So the
+     * monitor only serializes the standalone (JUnit) setup, where the fallback ticker runs.
+     */
+    public static void enterNativeMode() {
+        stopFallbackTicker();
+        nativeSerialized = true;
+    }
+
+    public static boolean isNativeSerialized() {
+        return nativeSerialized;
     }
 
     public static synchronized void startFallbackTicker() {
@@ -110,7 +129,17 @@ public final class SchedulerBridge {
     /**
      * Executes one tick of the Paper scheduler on the calling (main) thread.
      */
-    public static synchronized void heartbeat() {
+    public static void heartbeat() {
+        if (nativeSerialized) {
+            heartbeatSerialized();
+            return;
+        }
+        synchronized (SchedulerBridge.class) {
+            heartbeatSerialized();
+        }
+    }
+
+    private static void heartbeatSerialized() {
         if (inPluginBootstrap || !HeadlessPaperServer.isBooted()) return;
         HEARTBEAT_COUNT.incrementAndGet();
         Boolean prevThreadState = HeadlessPaperServer.enterPrimaryThread();

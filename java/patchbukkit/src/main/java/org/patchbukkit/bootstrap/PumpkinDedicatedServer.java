@@ -31,7 +31,6 @@ import net.minecraft.world.level.storage.LevelData;
 import net.minecraft.world.level.storage.LevelDataAndDimensions;
 import net.minecraft.world.level.storage.PlayerDataStorage;
 import org.bukkit.World;
-import org.spigotmc.SpigotConfig;
 import patchbukkit.bridge.NativeBridgeFfi;
 import patchbukkit.common.EmptyRequest;
 import patchbukkit.world.GetWorldInfoRequest;
@@ -60,11 +59,13 @@ public final class PumpkinDedicatedServer {
         server.setPreventProxyConnections(settings.getProperties().preventProxyConnections);
 
         io.papermc.paper.command.brigadier.PaperCommands.INSTANCE.setDispatcher(
-            server.getCommands(),
-            net.minecraft.commands.Commands.createValidationContext(server.registryAccess())
+            server.getCommands().upstreamDispatcher,
+            net.minecraft.commands.Commands.createValidationContext()
         );
         io.papermc.paper.command.brigadier.PaperCommands.INSTANCE.setValid();
 
+        // Paper 26.4 reads the global configuration while constructing CraftServer.
+        server.paperConfigurations.initializeGlobalConfiguration(server);
         PlayerDataStorage pds = getPlayerDataStorage(server);
         // Creates the real CraftServer (PlayerList's constructor does
         // `server.server = new CraftServer(...)`, which also calls Bukkit.setServer).
@@ -74,7 +75,7 @@ public final class PumpkinDedicatedServer {
         try {
             Field field = org.bukkit.craftbukkit.CraftServer.class.getDeclaredField("bukkitVersion");
             field.setAccessible(true);
-            field.set(server.server, "26.3-R0.1-SNAPSHOT");
+            field.set(server.server, "26.4-R0.1-SNAPSHOT");
             server.server.minimumAPI = org.bukkit.craftbukkit.util.ApiVersion.FLATTENING;
         } catch (Throwable ignored) {
         }
@@ -96,8 +97,6 @@ public final class PumpkinDedicatedServer {
             } catch (Throwable ignored) {}
         }
 
-        SpigotConfig.init((java.io.File) server.options.valueOf("spigot-settings"));
-        server.paperConfigurations.initializeGlobalConfiguration(server.registryAccess());
         server.paperConfigurations.initializeWorldDefaultsConfiguration(server.registryAccess());
 
         // Initialize ServerConnectionListener with a dummy bound channel so packet libraries
@@ -266,7 +265,7 @@ public final class PumpkinDedicatedServer {
                 dimType = overworldType;
             }
 
-            String name = info.res.getName().isEmpty() ? "world_" + env.name().toLowerCase() : info.res.getName();
+            String name = bukkitWorldName(info.res.getName(), env, overworld == null ? null : overworld.res.getName());
             createPumpkinLevel(
                 server,
                 name,
@@ -292,6 +291,52 @@ public final class PumpkinDedicatedServer {
     }
 
     private record PumpkinWorldInfo(UUID uuid, GetWorldInfoResponse res) {}
+
+    /**
+     * Pumpkin names every dimension of a level after the level folder, so the default nether
+     * and end share the overworld's name. Bukkit keys worlds by name, so they get Paper's
+     * {@code <level>_nether} and {@code <level>_the_end} names instead (the same names
+     * {@code WorldCreator} maps to {@code minecraft:the_nether} and {@code minecraft:the_end}).
+     */
+    static String bukkitWorldName(String pumpkinName, World.Environment env, String overworldName) {
+        String base = pumpkinName == null || pumpkinName.isEmpty() ? overworldName : pumpkinName;
+        if (base == null || base.isEmpty()) {
+            base = "world";
+        }
+        boolean sharesLevel = overworldName == null || overworldName.isEmpty() || base.equals(overworldName);
+        if (sharesLevel) {
+            return switch (env) {
+                case NETHER -> base + "_nether";
+                case THE_END -> base + "_the_end";
+                default -> base;
+            };
+        }
+        return base;
+    }
+
+    /**
+     * The name of Pumpkin's primary (first overworld) world, or {@code null} when Pumpkin cannot be
+     * asked yet. Paper's main level name has to match it: {@code WorldCreator(name)} only maps
+     * the main level name to {@code minecraft:overworld}.
+     */
+    public static String pumpkinPrimaryWorldName() {
+        try {
+            GetWorldsResponse response = NativeBridgeFfi.getWorlds(EmptyRequest.getDefaultInstance());
+            if (response == null) return null;
+            for (patchbukkit.common.UUID u : response.getWorldUuidsList()) {
+                GetWorldInfoResponse res = NativeBridgeFfi.getWorldInfo(
+                    GetWorldInfoRequest.newBuilder().setWorldUuid(u).build()
+                );
+                if (res == null) continue;
+                String dim = res.getDimension();
+                if (!dim.contains("nether") && !dim.contains("end") && !res.getName().isEmpty()) {
+                    return res.getName();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
 
     public static void createShadowOverworld(DedicatedServer server) {
         RegistryAccess.Frozen registries = server.registryAccess();

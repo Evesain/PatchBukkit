@@ -19,6 +19,11 @@ use crate::{
 static REGISTERED_PLAYERS: LazyLock<Mutex<HashMap<uuid::Uuid, (i32, bool)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Registrations queued for the JVM worker (`JvmCommand::RegisterPlayer`), so a burst of
+/// packets from a joining player queues one registration only.
+static PENDING_REGISTRATIONS: LazyLock<Mutex<HashMap<uuid::Uuid, (i32, bool)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 thread_local! {
     /// Re-entrant-safe scratch buffer for Protobuf serialization of outgoing events.
     static ENCODE_BUF: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
@@ -68,10 +73,13 @@ impl EventManager {
         } else {
             None
         };
-        if let Some(uuid) = leave_player_uuid
-            && let Ok(mut map) = REGISTERED_PLAYERS.lock()
-        {
-            map.remove(&uuid);
+        if let Some(uuid) = leave_player_uuid {
+            if let Ok(mut map) = REGISTERED_PLAYERS.lock() {
+                map.remove(&uuid);
+            }
+            if let Ok(mut pending) = PENDING_REGISTRATIONS.lock() {
+                pending.remove(&uuid);
+            }
         }
 
         // Panama FFM upcall fast-path for high-frequency network packets (`PacketReceived` / `PacketSent`).
@@ -153,21 +161,94 @@ impl EventManager {
     }
 
     pub fn ensure_player_registered_fast(jvm: &jni::JavaVM, player: &PlayerMeta) {
-        {
-            let map = REGISTERED_PLAYERS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if map.get(&player.uuid) == Some(&(player.entity_id, player.is_op)) {
-                return;
-            }
+        if Self::is_registered(player) {
+            return;
         }
-
+        if !crate::java::jvm::worker::is_jvm_worker_thread() {
+            Self::queue_registration(player);
+            return;
+        }
         let _ = jvm.attach_current_thread(|env| -> Result<()> {
             Self::ensure_player_registered(env, player)
         });
     }
 
+    fn is_registered(player: &PlayerMeta) -> bool {
+        REGISTERED_PLAYERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&player.uuid)
+            == Some(&(player.entity_id, player.is_op))
+    }
+
+    /// Hands the registration to the JVM worker (Bukkit's main thread) without waiting.
+    ///
+    /// `VirtualChannelManager.registerPlayer` creates the `ServerPlayer`, adds it to its level
+    /// (Paper checks the main thread for that) and simulates the login. Packet and async-event
+    /// threads hold no `PRIMARY_LOCK`, so they must not run it themselves, and they must not wait
+    /// for the worker either: a Pumpkin tick or player task blocked here could be the very thing
+    /// the worker is waiting on. Until the worker has run it, the player's packets pass through
+    /// uninspected, exactly as before the channel is injected.
+    fn queue_registration(player: &PlayerMeta) {
+        let key = (player.entity_id, player.is_op);
+        {
+            let mut pending = PENDING_REGISTRATIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pending.get(&player.uuid) == Some(&key) {
+                return;
+            }
+            pending.insert(player.uuid, key);
+        }
+        let sent = crate::java::native_callbacks::CALLBACK_CONTEXT
+            .get()
+            .is_some_and(|ctx| {
+                ctx.command_tx
+                    .try_send(crate::java::jvm::commands::JvmCommand::RegisterPlayer {
+                        player: player.clone(),
+                    })
+                    .is_ok()
+            });
+        if !sent {
+            // Retried by the player's next packet or event.
+            PENDING_REGISTRATIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&player.uuid);
+        }
+    }
+
+    /// Drops a queued registration the worker could not run, so a later packet queues it again.
+    pub fn forget_queued_registration(player: &PlayerMeta) {
+        PENDING_REGISTRATIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&player.uuid);
+    }
+
+    /// Runs a queued registration. Called on the JVM worker under `PRIMARY_LOCK`.
+    pub fn run_queued_registration(env: &mut Env, player: &PlayerMeta) {
+        let still_pending = PENDING_REGISTRATIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&player.uuid)
+            .is_some();
+        if !still_pending {
+            // The player left (or a newer registration ran) before the worker got here.
+            return;
+        }
+        if let Err(e) = Self::ensure_player_registered(env, player) {
+            tracing::warn!("Failed to register player {} on the JVM worker: {e}", player.name);
+        }
+    }
+
     fn ensure_player_registered(env: &mut Env, player: &PlayerMeta) -> Result<()> {
+        if !crate::java::jvm::worker::is_jvm_worker_thread() {
+            if !Self::is_registered(player) {
+                Self::queue_registration(player);
+            }
+            return Ok(());
+        }
         {
             let mut map = REGISTERED_PLAYERS
                 .lock()
@@ -196,12 +277,15 @@ impl EventManager {
         if let Err(e) = env.call_static_method(
             jni::jni_str!("org/patchbukkit/network/VirtualChannelManager"),
             jni::jni_str!("registerPlayer"),
-            jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;ZI)V"),
+            jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;ZIZ)V"),
             &[
                 (&uuid_jstr).into(),
                 (&name_jstr).into(),
                 jni::objects::JValue::Bool(player.is_op),
                 jni::objects::JValue::Int(player.entity_id),
+                // Only reached on the JVM worker or under `PRIMARY_LOCK`, which is Bukkit's
+                // main thread in this bridge.
+                jni::objects::JValue::Bool(true),
             ],
         ) {
             if env.exception_check() {

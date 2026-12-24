@@ -756,6 +756,10 @@ public final class PlayerBridge {
         if (!disconnected) {
             return;
         }
+        // The channel close listener may have kicked the Pumpkin player already.
+        if (!org.patchbukkit.network.VirtualChannelManager.getInstance().markPumpkinKickRequested(sp.getUUID())) {
+            return;
+        }
         String legacy = reason != null
             ? LegacyComponentSerializer.legacySection().serialize(reason)
             : "Kicked from server";

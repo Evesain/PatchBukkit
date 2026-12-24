@@ -121,9 +121,15 @@ pub unsafe extern "C" fn {fn_name}(
         unsafe {{ *output_len = 0 }};
         return std::ptr::null_mut();
     }};
-    let Some(response) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{
+    // Hand Bukkit's primary lock to other threads while Pumpkin runs the call: a host call that
+    // fires a PatchBukkit event (spawning an entity fires EntitySpawnEvent) runs that event on a
+    // native-wit-export thread, which would otherwise wait on this thread's lock forever.
+    let yield_guard = crate::java::jvm::worker::PrimaryLockYieldGuard::enter();
+    let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{
         {0}::{fn_name}_impl(request)
-    }})).unwrap_or_else(|_| {{
+    }}));
+    drop(yield_guard);
+    let Some(response) = response.unwrap_or_else(|_| {{
         tracing::error!("{fn_name}: panic caught across FFI boundary");
         None
     }}) else {{

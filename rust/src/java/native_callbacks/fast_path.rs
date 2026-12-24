@@ -1,7 +1,10 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::{
-    java::native_callbacks::{CALLBACK_CONTEXT, utils::with_player_uuid},
+    java::native_callbacks::{
+        CALLBACK_CONTEXT,
+        utils::{note_bridge_raw_write, with_player_uuid},
+    },
     wit::{WitBlockFlags, WitBlockPos, WitWorld, from_wit_uuid, to_wit_uuid},
 };
 
@@ -158,6 +161,8 @@ pub extern "C" fn ffi_fast_set_block_state_id(
     state_id: i32,
     apply_physics: i32,
 ) -> i32 {
+    // This call can fire a PatchBukkit event on another thread, which takes the primary lock.
+    let _yield = crate::java::jvm::worker::PrimaryLockYieldGuard::enter();
     if !(0..=65535).contains(&state_id) {
         return 0;
     }
@@ -193,6 +198,8 @@ pub extern "C" fn ffi_fast_teleport_entity(
     yaw: f32,
     pitch: f32,
 ) -> i32 {
+    // This call can fire a PatchBukkit event on another thread, which takes the primary lock.
+    let _yield = crate::java::jvm::worker::PrimaryLockYieldGuard::enter();
     let Some(ctx) = CALLBACK_CONTEXT.get() else {
         return 0;
     };
@@ -245,6 +252,8 @@ pub extern "C" fn ffi_fast_set_entity_velocity(
     vy: f64,
     vz: f64,
 ) -> i32 {
+    // This call can fire a PatchBukkit event on another thread, which takes the primary lock.
+    let _yield = crate::java::jvm::worker::PrimaryLockYieldGuard::enter();
     let velocity = (vx, vy, vz);
     let entity_uuid = uuid::Uuid::from_u64_pair(entity_msb as u64, entity_lsb as u64);
 
@@ -348,6 +357,7 @@ pub unsafe extern "C" fn ffi_fast_send_raw_packet(
     }
     let slice = unsafe { std::slice::from_raw_parts(data_ptr, data_len as usize) };
     let player_uuid = uuid::Uuid::from_u64_pair(player_msb as u64, player_lsb as u64);
+    note_bridge_raw_write(player_uuid, slice);
 
     if let Some(()) = with_player_uuid(player_uuid, |player| {
         if let Some(java_player) = player.as_java() {
@@ -369,6 +379,8 @@ pub extern "C" fn ffi_fast_load_chunk(
     chunk_z: i32,
     generate: i32,
 ) -> i32 {
+    // This call can fire a PatchBukkit event on another thread, which takes the primary lock.
+    let _yield = crate::java::jvm::worker::PrimaryLockYieldGuard::enter();
     let Some(world) = find_world_by_pair(world_msb, world_lsb) else {
         return 0;
     };

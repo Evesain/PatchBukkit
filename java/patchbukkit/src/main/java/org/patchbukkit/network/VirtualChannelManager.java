@@ -35,9 +35,40 @@ public final class VirtualChannelManager {
     }
 
     /**
-     * Entrypoint invoked by Rust's {@code EventManager::register_player} over JNI.
+     * How long a Pumpkin packet upcall waits for the player's channel before it lets the packet
+     * through uninspected. Pumpkin fires packet events on its tick and player tasks, so an
+     * upcall must never wait without bound.
      */
+    static final long UPCALL_LOCK_TIMEOUT_MS = 1000;
+
+    private static final java.util.concurrent.atomic.AtomicLong UPCALL_TIMEOUTS = new java.util.concurrent.atomic.AtomicLong();
+
+    /** Players whose Pumpkin connection the bridge already asked to kick. */
+    private final java.util.Set<UUID> pumpkinKickRequested = ConcurrentHashMap.newKeySet();
+
+    private static volatile boolean shuttingDown = false;
+
+    private static final java.util.concurrent.ExecutorService KICK_EXECUTOR =
+        java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "PatchBukkit-PumpkinKick");
+            t.setDaemon(true);
+            return t;
+        });
+
     public static void registerPlayer(String uuidStr, String name, boolean isOp, int entityId) {
+        registerPlayer(uuidStr, name, isOp, entityId, false);
+    }
+
+    /**
+     * Entrypoint invoked by Rust's {@code EventManager::register_player} over JNI.
+     *
+     * <p>Rust calls it only on the JVM worker or on a thread holding the bridge's
+     * {@code PRIMARY_LOCK} ({@code onPrimary}); registrations from packet and async-event threads
+     * are queued to the worker instead. Creating the {@code ServerPlayer} adds it to its level,
+     * which Paper only allows on the main thread, so the call runs as the primary thread.
+     */
+    public static void registerPlayer(String uuidStr, String name, boolean isOp, int entityId, boolean onPrimary) {
+        Boolean prevThreadState = onPrimary ? org.patchbukkit.bootstrap.HeadlessPaperServer.enterPrimaryThread() : null;
         try {
             UUID uuid = UUID.fromString(uuidStr);
             net.minecraft.server.level.ServerPlayer sp =
@@ -49,7 +80,72 @@ public final class VirtualChannelManager {
             }
         } catch (Throwable t) {
             LOGGER.log(Level.SEVERE, "Failed to register player: " + name, t);
+        } finally {
+            if (onPrimary) {
+                org.patchbukkit.bootstrap.HeadlessPaperServer.restoreThreadState(prevThreadState);
+            }
         }
+    }
+
+    /**
+     * Called when a player's virtual channel closes. If a plugin closed it (packetevents after an
+     * invalid packet, {@code Connection.disconnect} after a Bukkit kick), the real Pumpkin player
+     * is still connected and would keep playing against a dead pipeline, so it is kicked with the
+     * plugin's reason. Runs on the closing thread inside the pipeline lock, so the kick itself is
+     * handed to a separate thread and never calls into Pumpkin from here.
+     */
+    void onChannelClosed(PatchBukkitVirtualChannel channel) {
+        if (channel == null || channel.isBridgeClosing() || shuttingDown) return;
+        UUID uuid = channel.getPlayerUuid();
+        if (uuid == null || channels.get(uuid) != channel) return;
+        if (!org.patchbukkit.bridge.NativeFastPathFfi.isInitialized()) return;
+        LOGGER.info("[VirtualChannelManager] A plugin closed the connection of " + uuid + "; disconnecting the Pumpkin player");
+        try {
+            KICK_EXECUTOR.execute(() -> kickPumpkinPlayer(uuid, channel));
+        } catch (Throwable t) {
+            LOGGER.log(Level.WARNING, "[VirtualChannelManager] Could not queue the Pumpkin kick for " + uuid, t);
+        }
+    }
+
+    private void kickPumpkinPlayer(UUID uuid, PatchBukkitVirtualChannel channel) {
+        if (channel.isBridgeClosing() || shuttingDown) return;
+        String reason = disconnectReason(uuid, channel);
+        if (!markPumpkinKickRequested(uuid)) return;
+        try {
+            patchbukkit.bridge.NativeBridgeFfi.kickPlayer(
+                patchbukkit.entity.KickPlayerRequest.newBuilder()
+                    .setUuid(org.patchbukkit.bridge.BridgeUtils.convertUuid(uuid))
+                    .setMessage(reason)
+                    .build()
+            );
+        } catch (Throwable t) {
+            LOGGER.log(Level.WARNING, "[VirtualChannelManager] Pumpkin kick failed for " + uuid, t);
+        }
+    }
+
+    /** Reason for the Pumpkin kick: the plugin's disconnect packet, else the connection's details. */
+    static String disconnectReason(UUID uuid, PatchBukkitVirtualChannel channel) {
+        String reason = channel.getLastDisconnectReason();
+        if (reason == null || reason.isBlank()) {
+            try {
+                net.minecraft.server.level.ServerPlayer sp = INSTANCE.serverPlayers.get(uuid);
+                net.minecraft.network.DisconnectionDetails details =
+                    sp != null && sp.connection != null && sp.connection.connection != null
+                        ? sp.connection.connection.getDisconnectionDetails()
+                        : null;
+                if (details != null && details.reason() != null
+                        && !(details.reason().getContents() instanceof net.minecraft.network.chat.contents.TranslatableContents tc
+                             && "disconnect.endOfStream".equals(tc.getKey()))) {
+                    reason = details.reason().getString();
+                }
+            } catch (Throwable ignored) {}
+        }
+        return reason == null || reason.isBlank() ? "Disconnected" : reason;
+    }
+
+    /** Returns false if the bridge already asked Pumpkin to kick this player. */
+    public boolean markPumpkinKickRequested(UUID uuid) {
+        return uuid != null && pumpkinKickRequested.add(uuid);
     }
 
     public net.minecraft.server.level.ServerPlayer getOrCreateServerPlayer(UUID uuid, String name) {
@@ -327,6 +423,10 @@ public final class VirtualChannelManager {
     }
 
     public void shutdown() {
+        shuttingDown = true;
+        for (PatchBukkitVirtualChannel ch : channels.values()) {
+            if (ch != null) ch.markBridgeClosing();
+        }
         for (UUID uuid : new java.util.ArrayList<>(serverPlayers.keySet())) {
             try {
                 removePlayer(uuid);
@@ -393,7 +493,10 @@ public final class VirtualChannelManager {
 
     public void removePlayer(UUID uuid) {
         if (uuid == null) return;
-        PatchBukkitVirtualChannel channel = channels.remove(uuid);
+        PatchBukkitVirtualChannel channel = channels.get(uuid);
+        if (channel != null) channel.markBridgeClosing();
+        channels.remove(uuid);
+        pumpkinKickRequested.remove(uuid);
         net.minecraft.server.level.ServerPlayer sp = serverPlayers.remove(uuid);
 
         if (sp != null && org.patchbukkit.bootstrap.HeadlessPaperServer.isBooted()) {
@@ -553,6 +656,16 @@ public final class VirtualChannelManager {
         }
     }
 
+    /**
+     * Runs what an outbound write left queued on the channel's event loop. Packet libraries
+     * advance their protocol state in such a task (packetevents moves its encoder out of LOGIN
+     * after LoginSuccess), and every later packet is decoded with the wrong table without it.
+     */
+    private static void settleOutbound(PatchBukkitVirtualChannel channel) {
+        channel.runPendingTasks();
+        channel.drainPendingTasks();
+    }
+
     private void simulateChannelInjectionAndLogin(
             PatchBukkitVirtualChannel channel,
             UUID uuid,
@@ -613,7 +726,11 @@ public final class VirtualChannelManager {
             writeVarInt(loginSuccess, 0); // 0 properties
             loginSuccess.writeLong(0L);   // sessionId MSB (26.2+)
             loginSuccess.writeLong(0L);   // sessionId LSB (26.2+)
+            if (net.minecraft.SharedConstants.getProtocolVersion() >= 778) {
+                loginSuccess.writeByte(0); // trailing byte added in 26.4
+            }
             channel.writeAndFlush(loginSuccess);
+            settleOutbound(channel);
 
             // 3. Inbound LoginSuccessAck (0x03 in LOGIN -> transitions decoder to CONFIGURATION)
             ByteBuf loginAck = channel.alloc().buffer();
@@ -624,6 +741,7 @@ public final class VirtualChannelManager {
             ByteBuf configEnd = channel.alloc().buffer();
             writeVarInt(configEnd, 0x03);
             channel.writeAndFlush(configEnd);
+            settleOutbound(channel);
 
             // 5. Inbound ConfigurationEndAck (0x03 in CONFIGURATION -> transitions decoder to PLAY)
             ByteBuf configAck = channel.alloc().buffer();
@@ -632,7 +750,7 @@ public final class VirtualChannelManager {
 
             // 6. Bind authentic Paper outbound encoder & terminal connection handler for PLAY state.
             for (String handlerName : new java.util.ArrayList<>(channel.pipeline().names())) {
-                if (!PatchBukkitVirtualChannel.isDefaultHandlerName(handlerName)) {
+                if (!PatchBukkitVirtualChannel.isDefaultHandlerName(handlerName) && !handlerName.contains("packetevents")) {
                     if (handlerName.contains("encoder") && channel.pipeline().get("pre-" + handlerName) == null) {
                         channel.pipeline().addBefore(handlerName, "pre-" + handlerName, new io.netty.channel.ChannelOutboundHandlerAdapter());
                     } else if (handlerName.contains("decoder") && channel.pipeline().get("pre-" + handlerName) == null) {
@@ -689,6 +807,7 @@ public final class VirtualChannelManager {
                             dedicatedServer.enforceSecureProfile()
                     );
             channel.writeAndFlush(loginPacket);
+            settleOutbound(channel);
         } catch (Throwable t) {
             LOGGER.log(Level.WARNING, "[VirtualChannelManager] Failed to simulate login lifecycle for " + uuid, t);
         } finally {
@@ -725,7 +844,9 @@ public final class VirtualChannelManager {
     ) {
         if (payloadLen < 0 || (payloadLen > 0 && payloadAddr == 0L)) return 0;
         UUID uuid = new UUID(uuidMsb, uuidLsb);
-        PatchBukkitVirtualChannel channel = INSTANCE.getOrCreateChannel(uuid);
+        // Never create a channel here: after a plugin closed it or the player left, packets
+        // short-circuit until the player is gone.
+        PatchBukkitVirtualChannel channel = INSTANCE.channels.get(uuid);
         if (channel == null || !channel.isActive() || !channel.hasCustomPipelineHandlers()) return 0;
 
         byte[] payload = payloadLen > 0
@@ -734,19 +855,35 @@ public final class VirtualChannelManager {
                 .toArray(java.lang.foreign.ValueLayout.JAVA_BYTE)
             : new byte[0];
 
-        if (isOutbound != 0) {
-            return INSTANCE.handlePacketSent(uuid, packetId, payload) ? 1 : 0;
+        // Fail open: a channel held too long (a plugin stalled inside the pipeline) lets the packet
+        // through unchanged instead of blocking the Pumpkin thread that fired the event.
+        if (!channel.tryLockPipeline(UPCALL_LOCK_TIMEOUT_MS)) {
+            long n = UPCALL_TIMEOUTS.incrementAndGet();
+            if (n <= 20 || n % 1000 == 0) {
+                LOGGER.warning("[VirtualChannelManager] Channel of " + uuid + " busy for over "
+                    + UPCALL_LOCK_TIMEOUT_MS + " ms; passing packet 0x" + Integer.toHexString(packetId)
+                    + (isOutbound != 0 ? " (outbound)" : " (inbound)") + " through uninspected (" + n + " total)");
+            }
+            return 0;
         }
-        INSTANCE.handlePacketReceived(uuid, packetId, payload);
-        return 0;
+        try {
+            if (!channel.isActive()) return 0;
+            if (isOutbound != 0) {
+                return INSTANCE.handlePacketSent(uuid, packetId, payload) ? 1 : 0;
+            }
+            INSTANCE.handlePacketReceived(uuid, packetId, payload);
+            return 0;
+        } finally {
+            channel.unlockPipeline();
+        }
     }
 
     public void handlePacketReceived(UUID uuid, int packetId, byte[] payload) {
         if (uuid == null || payload == null) return;
         LOGGER.fine("[VirtualChannelManager] handlePacketReceived: uuid=" + uuid + " packetId=0x" + Integer.toHexString(packetId) + " len=" + payload.length);
-        PatchBukkitVirtualChannel channel = getOrCreateChannel(uuid);
+        PatchBukkitVirtualChannel channel = channels.get(uuid);
         if (channel == null || !channel.isActive() || !channel.hasCustomPipelineHandlers()) {
-            LOGGER.warning("[VirtualChannelManager] handlePacketReceived SKIPPED (no active channel or no custom handlers): uuid=" + uuid);
+            LOGGER.fine("[VirtualChannelManager] handlePacketReceived SKIPPED (no active channel or no custom handlers): uuid=" + uuid);
             return;
         }
 
@@ -799,10 +936,63 @@ public final class VirtualChannelManager {
      */
     public boolean handlePacketSent(UUID uuid, int packetId, byte[] payload) {
         if (uuid == null || payload == null) return false;
+        PatchBukkitVirtualChannel channel = channels.get(uuid);
+        if (channel == null) return false;
+
+        java.util.List<byte[]> previous = channel.currentCapture();
+        java.util.List<byte[]> frames = channel.beginCapture();
+        net.minecraft.network.protocol.Packet<?>[] decoded = new net.minecraft.network.protocol.Packet<?>[1];
+        boolean owned;
+        try {
+            owned = runOutbound(uuid, packetId, payload, decoded);
+        } finally {
+            channel.endCapture(previous);
+        }
+        // Nothing changed the packet: Pumpkin sends its own copy where it already is in the queue.
+        // Rewriting it would move it behind everything queued since, e.g. the login packet behind
+        // the chunks that need it.
+        if (owned && frames.size() == 1 && isUnchanged(frames.get(0), packetId, payload, decoded[0])) {
+            return false;
+        }
+        for (byte[] frame : frames) {
+            channel.sendToPumpkin(Unpooled.wrappedBuffer(frame));
+        }
+        return owned;
+    }
+
+    /** Whether the pipeline wrote out what it was given, byte for byte or re-encoded by Paper. */
+    private static boolean isUnchanged(byte[] frame, int packetId, byte[] payload,
+                                       net.minecraft.network.protocol.Packet<?> packet) {
+        ByteBuf original = Unpooled.buffer(5 + payload.length);
+        ByteBuf reencoded = Unpooled.buffer(5 + payload.length);
+        ByteBuf written = Unpooled.wrappedBuffer(frame);
+        try {
+            writeVarInt(original, packetId);
+            original.writeBytes(payload);
+            if (written.equals(original)) return true;
+            if (packet == null) return false;
+            encodeClientbound(reencoded, packet);
+            return written.equals(reencoded);
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            original.release();
+            reencoded.release();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void encodeClientbound(ByteBuf out, net.minecraft.network.protocol.Packet<?> packet) {
+        getClientboundProtocol().codec().encode(out,
+            (net.minecraft.network.protocol.Packet<? super net.minecraft.network.protocol.game.ClientGamePacketListener>) packet);
+    }
+
+    private boolean runOutbound(UUID uuid, int packetId, byte[] payload,
+                                net.minecraft.network.protocol.Packet<?>[] decoded) {
         LOGGER.fine("[VirtualChannelManager] handlePacketSent: uuid=" + uuid + " packetId=0x" + Integer.toHexString(packetId) + " len=" + payload.length);
-        PatchBukkitVirtualChannel channel = getOrCreateChannel(uuid);
+        PatchBukkitVirtualChannel channel = channels.get(uuid);
         if (channel == null || !channel.isActive() || !channel.hasCustomPipelineHandlers()) {
-            LOGGER.warning("[VirtualChannelManager] handlePacketSent SKIPPED (no active channel or no custom handlers): uuid=" + uuid);
+            LOGGER.fine("[VirtualChannelManager] handlePacketSent SKIPPED (no active channel or no custom handlers): uuid=" + uuid);
             return false;
         }
 
@@ -833,8 +1023,9 @@ public final class VirtualChannelManager {
                 try {
                     net.minecraft.network.protocol.Packet<?> packet = protocol.codec().decode(buffer);
                     if (packet != null) {
+                        decoded[0] = packet;
                         io.netty.util.ReferenceCountUtil.release(buffer);
-                        io.netty.channel.ChannelFuture writeFuture = channel.writeAndFlush(packet);
+                        io.netty.channel.ChannelFuture writeFuture = channel.writeFromPumpkin(packet);
                         if (writeFuture.cause() != null) {
                             LOGGER.log(Level.WARNING, "[VirtualChannelManager] Outbound write failed for 0x" + Integer.toHexString(packetId), writeFuture.cause());
                         }

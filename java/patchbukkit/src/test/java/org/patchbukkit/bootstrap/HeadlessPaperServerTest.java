@@ -191,15 +191,16 @@ public class HeadlessPaperServerTest {
         assertSame(server.server, bukkitServerAfterBoot, "CraftServer registers itself with Bukkit");
         assertSame(server, server.server.getServer());
         assertNotNull(server.getPlayerList());
-        assertEquals("26.3-R0.1-SNAPSHOT", Bukkit.getBukkitVersion());
-        assertEquals("26.3", Bukkit.getMinecraftVersion());
-        assertEquals("26.3", server.getServerVersion());
-        assertTrue(Bukkit.getVersion().contains("26.3"), "Version string must contain 26.3");
+        assertEquals("26.4-R0.1-SNAPSHOT", Bukkit.getBukkitVersion());
+        assertEquals("26.4", Bukkit.getMinecraftVersion());
+        assertEquals("26.4", server.getServerVersion());
+        assertTrue(Bukkit.getVersion().contains("26.4"), "Version string must contain 26.4");
     }
 
     @Test
     void allPaperFilesStayInsideRoot() {
-        for (String file : new String[] {"server.properties", "bukkit.yml", "commands.yml", "spigot.yml", "config"}) {
+        // Paper 26.4 migrated the Bukkit and Spigot settings to Paper configuration.
+        for (String file : new String[] {"server.properties", "commands.yml", "config", "worlds"}) {
             assertTrue(Files.exists(root.resolve(file)), file + " should be created under the PatchBukkit root");
         }
     }

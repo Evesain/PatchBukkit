@@ -666,6 +666,9 @@ public final class EntityBridge {
         if (craftEntity == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         Entity handle = craftEntity.getHandle();
         if (handle == null) return;
+        // Moving an entity updates the chunk system, which only a tick thread may do. An async
+        // caller (tab completion calling getLocation) reads the last synced state instead.
+        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) return;
         SYNCING.set(true);
         try {
             if (!NativeFastPathFfi.syncNmsEntityState(handle)) {

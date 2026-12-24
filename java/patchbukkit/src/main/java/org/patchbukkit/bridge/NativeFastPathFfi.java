@@ -365,6 +365,9 @@ public final class NativeFastPathFfi {
      * without Protobuf {@code SendRawPacketRequest} / {@code ByteString} allocation.
      */
     public static boolean sendRawPacket(UUID playerUuid, ByteBuf buf) {
+        // True once the call was made, even if the player has gone. Falling back to the protobuf
+        // call would release the primary lock while the channel's pipeline lock is held, and a
+        // quit handler holding the former and sending a packet then deadlocks against us.
         MethodHandle h = sendRawPacketHandle;
         if (h == null || playerUuid == null || buf == null) return false;
         int readable = buf.readableBytes();
@@ -372,36 +375,36 @@ public final class NativeFastPathFfi {
         try {
             if (buf.hasMemoryAddress()) {
                 MemorySegment seg = MemorySegment.ofAddress(buf.memoryAddress() + buf.readerIndex());
-                int res = (int) h.invokeExact(
+                int ignored = (int) h.invokeExact(
                     playerUuid.getMostSignificantBits(),
                     playerUuid.getLeastSignificantBits(),
                     seg,
                     readable
                 );
-                return res != 0;
+                return true;
             }
             if (readable <= PACKET_SCRATCH_SIZE) {
                 MemorySegment scratch = PACKET_SCRATCH_BUF.get();
                 ByteBuffer nioBuf = scratch.asSlice(0, readable).asByteBuffer();
                 buf.getBytes(buf.readerIndex(), nioBuf);
-                int res = (int) h.invokeExact(
+                int ignored = (int) h.invokeExact(
                     playerUuid.getMostSignificantBits(),
                     playerUuid.getLeastSignificantBits(),
                     scratch,
                     readable
                 );
-                return res != 0;
+                return true;
             }
             try (Arena fallback = Arena.ofConfined()) {
                 MemorySegment seg = fallback.allocate(readable, 1);
                 buf.getBytes(buf.readerIndex(), seg.asByteBuffer());
-                int res = (int) h.invokeExact(
+                int ignored = (int) h.invokeExact(
                     playerUuid.getMostSignificantBits(),
                     playerUuid.getLeastSignificantBits(),
                     seg,
                     readable
                 );
-                return res != 0;
+                return true;
             }
         } catch (Throwable t) {
             return false;

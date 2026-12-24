@@ -32,7 +32,24 @@ public class PatchBukkitVirtualChannel extends EmbeddedChannel {
     private int compressionThreshold = 256;
     private boolean encrypted = false;
     private volatile boolean suppressOutboundBridge = false;
+    private volatile Object pumpkinPositionPacket;
+    private volatile java.util.List<byte[]> capture;
     private int pipelineDepth = 0;
+
+    /**
+     * Serializes pipeline operations on this channel. It used to be the channel's monitor
+     * ({@code synchronized} methods), which a Pumpkin packet upcall could only wait on forever.
+     * Upcalls take it with {@link #tryLockPipeline(long)} instead, so a stalled holder makes them
+     * fail open rather than wedge a Pumpkin tick or player task.
+     */
+    private final java.util.concurrent.locks.ReentrantLock pipelineLock =
+        new java.util.concurrent.locks.ReentrantLock();
+
+    /** Set when the bridge itself closes the channel (player left, shutdown): no Pumpkin kick. */
+    private volatile boolean bridgeClosing = false;
+
+    /** Plain-text reason of the last {@code ClientboundDisconnectPacket} written to this channel. */
+    private volatile String lastDisconnectReason;
 
     public PatchBukkitVirtualChannel(UUID playerUuid) {
         super();
@@ -42,6 +59,35 @@ public class PatchBukkitVirtualChannel extends EmbeddedChannel {
 
         makeEventLoopThreadSafe();
         setupPipeline();
+        // A plugin closing the channel (packetevents on an invalid packet, Connection.disconnect
+        // after a Bukkit kick) must disconnect the real Pumpkin player too. The listener runs on
+        // the closing thread, inside the pipeline lock: it only hands the kick off.
+        closeFuture().addListener(f -> VirtualChannelManager.getInstance().onChannelClosed(this));
+    }
+
+    public boolean tryLockPipeline(long timeoutMillis) {
+        try {
+            return pipelineLock.tryLock(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    public void unlockPipeline() {
+        pipelineLock.unlock();
+    }
+
+    public void markBridgeClosing() {
+        bridgeClosing = true;
+    }
+
+    public boolean isBridgeClosing() {
+        return bridgeClosing;
+    }
+
+    public String getLastDisconnectReason() {
+        return lastDisconnectReason;
     }
 
     /**
@@ -109,76 +155,106 @@ public class PatchBukkitVirtualChannel extends EmbeddedChannel {
         }
     }
 
-    public synchronized PatchBukkitVirtualChannel fireInbound(Object msg) {
+    public PatchBukkitVirtualChannel fireInbound(Object msg) {
+        pipelineLock.lock();
         pipelineDepth++;
         try {
             pipeline().fireChannelRead(msg);
         } finally {
             pipelineDepth--;
-            drainPendingTasks();
+            try {
+                drainPendingTasks();
+            } finally {
+                pipelineLock.unlock();
+            }
         }
         return this;
     }
 
     @Override
-    public synchronized io.netty.channel.ChannelFuture writeAndFlush(Object msg) {
+    public io.netty.channel.ChannelFuture writeAndFlush(Object msg) {
+        pipelineLock.lock();
         pipelineDepth++;
         try {
             return super.writeAndFlush(msg);
         } finally {
             pipelineDepth--;
-            drainPendingTasks();
+            try {
+                drainPendingTasks();
+            } finally {
+                pipelineLock.unlock();
+            }
         }
     }
 
     @Override
-    public synchronized io.netty.channel.ChannelFuture writeAndFlush(Object msg, ChannelPromise promise) {
+    public io.netty.channel.ChannelFuture writeAndFlush(Object msg, ChannelPromise promise) {
+        pipelineLock.lock();
         pipelineDepth++;
         try {
             return super.writeAndFlush(msg, promise);
         } finally {
             pipelineDepth--;
-            drainPendingTasks();
+            try {
+                drainPendingTasks();
+            } finally {
+                pipelineLock.unlock();
+            }
         }
     }
 
     @Override
-    public synchronized io.netty.channel.ChannelFuture write(Object msg) {
+    public io.netty.channel.ChannelFuture write(Object msg) {
+        pipelineLock.lock();
         pipelineDepth++;
         try {
             return super.write(msg);
         } finally {
             pipelineDepth--;
-            drainPendingTasks();
+            try {
+                drainPendingTasks();
+            } finally {
+                pipelineLock.unlock();
+            }
         }
     }
 
     @Override
-    public synchronized io.netty.channel.ChannelFuture write(Object msg, ChannelPromise promise) {
+    public io.netty.channel.ChannelFuture write(Object msg, ChannelPromise promise) {
+        pipelineLock.lock();
         pipelineDepth++;
         try {
             return super.write(msg, promise);
         } finally {
             pipelineDepth--;
-            drainPendingTasks();
+            try {
+                drainPendingTasks();
+            } finally {
+                pipelineLock.unlock();
+            }
         }
     }
 
     @Override
-    public synchronized io.netty.channel.Channel flush() {
+    public io.netty.channel.Channel flush() {
+        pipelineLock.lock();
         pipelineDepth++;
         try {
             return super.flush();
         } finally {
             pipelineDepth--;
-            drainPendingTasks();
+            try {
+                drainPendingTasks();
+            } finally {
+                pipelineLock.unlock();
+            }
         }
     }
 
     private static final java.util.Set<String> DEFAULT_HANDLER_NAMES = java.util.Set.of(
         "timeout", "legacy_query", "splitter", "decrypt", "decompress", "decoder",
         "prepender", "encrypt", "compress", "bridge_outbound", "encoder", "bundle_packer",
-        "packet_handler", "DefaultChannelPipeline$TailContext#0"
+        "packet_handler", "DefaultChannelPipeline$TailContext#0", "pumpkin_position_guard"
     );
 
     public static boolean isDefaultHandlerName(String name) {
@@ -202,6 +278,47 @@ public class PatchBukkitVirtualChannel extends EmbeddedChannel {
         this.suppressOutboundBridge = suppress;
     }
 
+    /**
+     * Holds back what the pipeline writes instead of sending it, until {@link #endCapture}. The
+     * caller holds the pipeline lock, so no other thread's writes can land in the list.
+     */
+    java.util.List<byte[]> beginCapture() {
+        capture = new java.util.ArrayList<>(2);
+        return capture;
+    }
+
+    void endCapture(java.util.List<byte[]> previous) {
+        capture = previous;
+    }
+
+    java.util.List<byte[]> currentCapture() {
+        return capture;
+    }
+
+    /** Sends one framed packet (id followed by payload) straight to Pumpkin. */
+    void sendToPumpkin(ByteBuf buf) {
+        try {
+            if (!org.patchbukkit.bridge.NativeFastPathFfi.sendRawPacket(playerUuid, buf)) {
+                byte[] bytes = new byte[buf.readableBytes()];
+                buf.getBytes(buf.readerIndex(), bytes);
+                patchbukkit.bridge.NativeBridgeFfi.sendRawPacket(
+                    patchbukkit.entity.SendRawPacketRequest.newBuilder()
+                        .setUuid(org.patchbukkit.bridge.BridgeUtils.convertUuid(playerUuid))
+                        .setPayload(com.google.protobuf.ByteString.copyFrom(bytes))
+                        .build()
+                );
+            }
+        } catch (Throwable t) {
+            LOGGER.log(java.util.logging.Level.FINE, "[PatchBukkitVirtualChannel] Failed to send raw packet to Pumpkin for " + playerUuid, t);
+        }
+    }
+
+    /** Writes a packet Pumpkin produced; see the "pumpkin_position_guard" handler. */
+    public io.netty.channel.ChannelFuture writeFromPumpkin(Object packet) {
+        pumpkinPositionPacket = packet;
+        return writeAndFlush(packet);
+    }
+
     public boolean isSuppressOutboundBridge() {
         return suppressOutboundBridge;
     }
@@ -222,19 +339,13 @@ public class PatchBukkitVirtualChannel extends EmbeddedChannel {
                     try {
                         int readable = buf.readableBytes();
                         if (readable > 0 && !suppressOutboundBridge) {
-                            try {
-                                if (!org.patchbukkit.bridge.NativeFastPathFfi.sendRawPacket(playerUuid, buf)) {
-                                    byte[] bytes = new byte[readable];
-                                    buf.getBytes(buf.readerIndex(), bytes);
-                                    patchbukkit.bridge.NativeBridgeFfi.sendRawPacket(
-                                        patchbukkit.entity.SendRawPacketRequest.newBuilder()
-                                            .setUuid(org.patchbukkit.bridge.BridgeUtils.convertUuid(playerUuid))
-                                            .setPayload(com.google.protobuf.ByteString.copyFrom(bytes))
-                                            .build()
-                                    );
-                                }
-                            } catch (Throwable t) {
-                                LOGGER.log(java.util.logging.Level.FINE, "[PatchBukkitVirtualChannel] Failed to send raw packet to Pumpkin for " + playerUuid, t);
+                            java.util.List<byte[]> held = capture;
+                            if (held != null) {
+                                byte[] frame = new byte[readable];
+                                buf.getBytes(buf.readerIndex(), frame);
+                                held.add(frame);
+                            } else {
+                                sendToPumpkin(buf);
                             }
                         }
                     } finally {
@@ -298,6 +409,11 @@ public class PatchBukkitVirtualChannel extends EmbeddedChannel {
         pipeline().addLast("bundle_packer", new ChannelOutboundHandlerAdapter() {
             @Override
             public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
+                if (msg instanceof net.minecraft.network.protocol.common.ClientboundDisconnectPacket disconnect) {
+                    try {
+                        lastDisconnectReason = disconnect.reason().getString();
+                    } catch (Throwable ignored) {}
+                }
                 if (msg instanceof net.minecraft.network.protocol.BundlePacket<?> bundle) {
                     for (net.minecraft.network.protocol.Packet<?> sub : bundle.subPackets()) {
                         ctx.write(sub, ctx.voidPromise());
@@ -325,6 +441,22 @@ public class PatchBukkitVirtualChannel extends EmbeddedChannel {
                     LOGGER.log(java.util.logging.Level.WARNING,
                         "[PatchBukkitVirtualChannel] Exception in pipeline for " + playerUuid, cause);
                 }
+            }
+        });
+
+        // Last added, so the first outbound handler. Pumpkin owns player positions and teleport
+        // ids: a position packet the embedded Paper server built itself would reuse the id of
+        // Pumpkin's next teleport, and Pumpkin kicks a client that confirms one id twice. The
+        // teleport itself reaches Pumpkin through the CraftEntity bridge.
+        pipeline().addLast("pumpkin_position_guard", new ChannelOutboundHandlerAdapter() {
+            @Override
+            public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+                if (msg instanceof net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket
+                        && msg != pumpkinPositionPacket) {
+                    promise.setSuccess();
+                    return;
+                }
+                ctx.write(msg, promise);
             }
         });
     }

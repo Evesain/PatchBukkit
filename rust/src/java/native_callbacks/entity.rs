@@ -931,6 +931,13 @@ pub fn ffi_native_bridge_send_game_event_impl(request: SendGameEventRequest) -> 
 }
 
 pub fn ffi_native_bridge_send_raw_packet_impl(request: SendRawPacketRequest) -> Option<()> {
+    if let Some(uuid) = request
+        .uuid
+        .as_ref()
+        .and_then(|u| uuid::Uuid::parse_str(&u.value).ok())
+    {
+        crate::java::native_callbacks::utils::note_bridge_raw_write(uuid, &request.payload);
+    }
     with_player(request.uuid.as_ref(), |player| {
         if let Some(java) = player.as_java() {
             java.send_raw_packet_data_unobserved(&request.payload);
