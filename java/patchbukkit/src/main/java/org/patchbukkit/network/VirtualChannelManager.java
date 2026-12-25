@@ -161,7 +161,21 @@ public final class VirtualChannelManager {
             && !serverPlayers.containsKey(entity.getUUID());
     }
 
-    public synchronized net.minecraft.server.level.ServerPlayer getOrCreateServerPlayer(
+    /** Test hook: runs where construction calls into Pumpkin. */
+    volatile java.util.function.Consumer<UUID> constructionHook;
+
+    /** Guards publishing a new player. Nothing that can call into Pumpkin may run while it is held. */
+    private final Object publishLock = new Object();
+
+    /**
+     * Returns the player's {@code ServerPlayer}, creating it on first use.
+     *
+     * <p>No monitor is held across calls into Pumpkin: such a call gives up the bridge's primary
+     * lock until it returns, so a thread that took that lock and then blocked on the monitor would
+     * deadlock the server. Racing threads may therefore each build a candidate, but only the first
+     * one published is kept, and only its creator adds it to the server and simulates the login.
+     */
+    public net.minecraft.server.level.ServerPlayer getOrCreateServerPlayer(
         UUID uuid,
         String name,
         int entityId
@@ -169,35 +183,7 @@ public final class VirtualChannelManager {
         if (uuid == null) return null;
         net.minecraft.server.level.ServerPlayer existing = serverPlayers.get(uuid);
         if (existing != null) {
-            if (entityId > 0 && existing.getId() != entityId) {
-                existing.setId(entityId);
-                PatchBukkitVirtualChannel ch = channels.get(uuid);
-                if (ch != null && org.patchbukkit.bootstrap.HeadlessPaperServer.isBooted()) {
-                    ch.setSuppressOutboundBridge(true);
-                    try {
-                        net.minecraft.server.dedicated.DedicatedServer ds = org.patchbukkit.bootstrap.HeadlessPaperServer.get();
-                        net.minecraft.server.level.ServerLevel lvl = ds.getLevel(net.minecraft.world.level.Level.OVERWORLD);
-                        ch.writeAndFlush(new net.minecraft.network.protocol.game.ClientboundLoginPacket(
-                                existing.getId(),
-                                lvl.getLevelData().isHardcore(),
-                                ds.levelKeys(),
-                                ds.getMaxPlayers(),
-                                10,
-                                10,
-                                false,
-                                true,
-                                false,
-                                existing.createCommonSpawnInfo(lvl),
-                                ds.usesAuthentication(),
-                                ds.enforceSecureProfile()
-                        ));
-                    } catch (Throwable ignored) {
-                    } finally {
-                        ch.setSuppressOutboundBridge(false);
-                    }
-                }
-            }
-            return existing;
+            return updateExistingPlayer(uuid, existing, entityId);
         }
 
         if (!org.patchbukkit.bootstrap.HeadlessPaperServer.isBooted()) {
@@ -206,6 +192,8 @@ public final class VirtualChannelManager {
 
         try {
             net.minecraft.server.dedicated.DedicatedServer dedicatedServer = org.patchbukkit.bootstrap.HeadlessPaperServer.get();
+            java.util.function.Consumer<UUID> hook = constructionHook;
+            if (hook != null) hook.accept(uuid);
             net.minecraft.server.level.ServerLevel level = resolvePlayerLevel(dedicatedServer, uuid);
             String rawName = name != null && !name.isEmpty() ? name : "Player";
             if (rawName.length() > 16) {
@@ -252,63 +240,72 @@ public final class VirtualChannelManager {
                 plField.set(connection, listener);
             } catch (Throwable ignored) {}
 
-            if (dedicatedServer.getConnection() != null && dedicatedServer.getConnection().getConnections() != null) {
-                dedicatedServer.getConnection().getConnections().add(connection);
-            }
+            net.minecraft.server.level.ServerPlayer published;
+            synchronized (publishLock) {
+                published = serverPlayers.get(uuid);
+                if (published == null) {
+                    if (dedicatedServer.getConnection() != null && dedicatedServer.getConnection().getConnections() != null) {
+                        dedicatedServer.getConnection().getConnections().add(connection);
+                    }
 
-            net.minecraft.server.dedicated.DedicatedPlayerList pl =
-                    (net.minecraft.server.dedicated.DedicatedPlayerList) dedicatedServer.getPlayerList();
-            if (pl != null) {
-                if (pl.getPlayers() != null && !pl.getPlayers().contains(serverPlayer)) {
-                    pl.getPlayers().add(serverPlayer);
+                    net.minecraft.server.dedicated.DedicatedPlayerList pl =
+                            (net.minecraft.server.dedicated.DedicatedPlayerList) dedicatedServer.getPlayerList();
+                    if (pl != null) {
+                        if (pl.getPlayers() != null && !pl.getPlayers().contains(serverPlayer)) {
+                            pl.getPlayers().add(serverPlayer);
+                        }
+                        try {
+                            java.lang.reflect.Field byUuidField = null;
+                            Class<?> curPl = pl.getClass();
+                            while (curPl != null && byUuidField == null) {
+                                for (java.lang.reflect.Field f : curPl.getDeclaredFields()) {
+                                    if (f.getName().equals("playersByUUID")) {
+                                        byUuidField = f;
+                                        break;
+                                    }
+                                }
+                                curPl = curPl.getSuperclass();
+                            }
+                            if (byUuidField != null) {
+                                byUuidField.setAccessible(true);
+                                @SuppressWarnings("unchecked")
+                                Map<UUID, net.minecraft.server.level.ServerPlayer> map =
+                                        (Map<UUID, net.minecraft.server.level.ServerPlayer>) byUuidField.get(pl);
+                                if (map != null) {
+                                    map.put(uuid, serverPlayer);
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                        try {
+                            java.lang.reflect.Field byNameField = null;
+                            Class<?> curPl = pl.getClass();
+                            while (curPl != null && byNameField == null) {
+                                for (java.lang.reflect.Field f : curPl.getDeclaredFields()) {
+                                    if (f.getName().equals("playersByName")) {
+                                        byNameField = f;
+                                        break;
+                                    }
+                                }
+                                curPl = curPl.getSuperclass();
+                            }
+                            if (byNameField != null) {
+                                byNameField.setAccessible(true);
+                                @SuppressWarnings("unchecked")
+                                Map<String, net.minecraft.server.level.ServerPlayer> byName =
+                                        (Map<String, net.minecraft.server.level.ServerPlayer>) byNameField.get(pl);
+                                if (byName != null) {
+                                    byName.put(rawName.toLowerCase(java.util.Locale.ROOT), serverPlayer);
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+
+                    serverPlayers.put(uuid, serverPlayer);
                 }
-                try {
-                    java.lang.reflect.Field byUuidField = null;
-                    Class<?> curPl = pl.getClass();
-                    while (curPl != null && byUuidField == null) {
-                        for (java.lang.reflect.Field f : curPl.getDeclaredFields()) {
-                            if (f.getName().equals("playersByUUID")) {
-                                byUuidField = f;
-                                break;
-                            }
-                        }
-                        curPl = curPl.getSuperclass();
-                    }
-                    if (byUuidField != null) {
-                        byUuidField.setAccessible(true);
-                        @SuppressWarnings("unchecked")
-                        Map<UUID, net.minecraft.server.level.ServerPlayer> map =
-                                (Map<UUID, net.minecraft.server.level.ServerPlayer>) byUuidField.get(pl);
-                        if (map != null) {
-                            map.put(uuid, serverPlayer);
-                        }
-                    }
-                } catch (Throwable ignored) {}
-                try {
-                    java.lang.reflect.Field byNameField = null;
-                    Class<?> curPl = pl.getClass();
-                    while (curPl != null && byNameField == null) {
-                        for (java.lang.reflect.Field f : curPl.getDeclaredFields()) {
-                            if (f.getName().equals("playersByName")) {
-                                byNameField = f;
-                                break;
-                            }
-                        }
-                        curPl = curPl.getSuperclass();
-                    }
-                    if (byNameField != null) {
-                        byNameField.setAccessible(true);
-                        @SuppressWarnings("unchecked")
-                        Map<String, net.minecraft.server.level.ServerPlayer> byName =
-                                (Map<String, net.minecraft.server.level.ServerPlayer>) byNameField.get(pl);
-                        if (byName != null) {
-                            byName.put(rawName.toLowerCase(java.util.Locale.ROOT), serverPlayer);
-                        }
-                    }
-                } catch (Throwable ignored) {}
             }
-
-            serverPlayers.put(uuid, serverPlayer);
+            if (published != null) {
+                return updateExistingPlayer(uuid, published, entityId);
+            }
             addPlayerToLevel(level, serverPlayer);
 
             // Trigger server channel accept handlers (e.g. PacketEvents ServerChannelHandler)
@@ -322,6 +319,42 @@ public final class VirtualChannelManager {
             LOGGER.log(Level.WARNING, "[VirtualChannelManager] Failed to construct ServerPlayer for " + uuid, t);
             return null;
         }
+    }
+
+    private net.minecraft.server.level.ServerPlayer updateExistingPlayer(
+        UUID uuid,
+        net.minecraft.server.level.ServerPlayer existing,
+        int entityId
+    ) {
+        if (entityId > 0 && existing.getId() != entityId) {
+            existing.setId(entityId);
+            PatchBukkitVirtualChannel ch = channels.get(uuid);
+            if (ch != null && org.patchbukkit.bootstrap.HeadlessPaperServer.isBooted()) {
+                ch.setSuppressOutboundBridge(true);
+                try {
+                    net.minecraft.server.dedicated.DedicatedServer ds = org.patchbukkit.bootstrap.HeadlessPaperServer.get();
+                    net.minecraft.server.level.ServerLevel lvl = ds.getLevel(net.minecraft.world.level.Level.OVERWORLD);
+                    ch.writeAndFlush(new net.minecraft.network.protocol.game.ClientboundLoginPacket(
+                            existing.getId(),
+                            lvl.getLevelData().isHardcore(),
+                            ds.levelKeys(),
+                            ds.getMaxPlayers(),
+                            10,
+                            10,
+                            false,
+                            true,
+                            false,
+                            existing.createCommonSpawnInfo(lvl),
+                            ds.usesAuthentication(),
+                            ds.enforceSecureProfile()
+                    ));
+                } catch (Throwable ignored) {
+                } finally {
+                    ch.setSuppressOutboundBridge(false);
+                }
+            }
+        }
+        return existing;
     }
 
     private static net.minecraft.server.level.ServerLevel resolvePlayerLevel(

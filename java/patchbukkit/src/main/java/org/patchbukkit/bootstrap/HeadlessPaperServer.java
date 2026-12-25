@@ -128,6 +128,22 @@ public final class HeadlessPaperServer {
         );
     }
 
+    /**
+     * {@code PacketProcessor} compares thread identity with the thread that booted the server, but
+     * commands and events run on whichever Pumpkin thread holds the bridge's primary lock. CraftBukkit
+     * reaches packet handlers from plugin calls ({@code openInventory} with a menu already open closes
+     * it through {@code handleContainerClose}), so this check has to agree with {@code isTickThread}.
+     */
+    private static void patchPacketThreadCheck() {
+        BridgePatcher.register(
+            net.minecraft.network.PacketProcessor.class,
+            "HeadlessPaperServer",
+            builder -> builder
+                .method(ElementMatchers.named("isSameThread"))
+                .intercept(MethodDelegation.to(TickThreadInterceptor.class))
+        );
+    }
+
     private static boolean isInternalHostVmArg(String arg) {
         if (arg == null) return false;
         return arg.startsWith("-javaagent:")
@@ -301,6 +317,7 @@ public final class HeadlessPaperServer {
         var origOut = org.patchbukkit.log.LogBridge.ORIGINAL_OUT;
         setMainThread(Thread.currentThread());
         patchTickThread();
+        patchPacketThreadCheck();
         WorldBridge.patch();
         EntityBridge.patch();
         PlayerBridge.patch();
