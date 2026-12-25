@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{
+    events::identity,
     java::native_callbacks::{
         fast_path::PACKET_INTERCEPTION_ENABLED,
         utils::{EventPlayerGuard, is_in_native_bridge_write},
@@ -32,7 +33,16 @@ pub struct PlayerMeta {
 impl PlayerMeta {
     #[must_use]
     pub fn from_wit(player: &WitPlayer) -> Self {
-        let uuid = from_wit_uuid(player.get_id());
+        Self::of(from_wit_uuid(player.get_id()), player)
+    }
+
+    /// Like [`Self::from_wit`] for a caller that already asked the player for its id.
+    #[must_use]
+    pub fn of(uuid: uuid::Uuid, player: &WitPlayer) -> Self {
+        identity::get_or_read_player(uuid, || Self::read(uuid, player))
+    }
+
+    fn read(uuid: uuid::Uuid, player: &WitPlayer) -> Self {
         let name = player.get_name();
         let entity_id = player.as_entity().get_id() as i32;
         let is_op = perm_level_to_i32(player.get_permission_level()) > 0;
@@ -139,6 +149,7 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
             let Ok(mut data) = event.get_player_join() else {
                 return;
             };
+            identity::forget(from_wit_uuid(data.player.get_id()));
             let proto_data = Data::PlayerJoin(PlayerJoinEvent {
                 player_uuid: wit_player_proto_uuid(&data.player),
                 join_message: data.join_message.to_json(),
@@ -165,6 +176,8 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
             let Ok(mut data) = event.get_player_leave() else {
                 return;
             };
+            let uuid = from_wit_uuid(data.player.get_id());
+            identity::forget(uuid);
             let proto_data = Data::PlayerLeave(PlayerLeaveEvent {
                 player_uuid: wit_player_proto_uuid(&data.player),
                 leave_message: data.leave_message.to_json(),
@@ -185,11 +198,14 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
             if blocking {
                 let _ = event.set_player_leave(data);
             }
+            // Nothing about this connection may outlive it.
+            identity::forget(uuid);
         }
         WitEventType::PlayerLogin => {
             let Ok(mut data) = event.get_player_login() else {
                 return;
             };
+            identity::forget(from_wit_uuid(data.player.get_id()));
             let proto_data = {
                 let ip_address = data.player.get_ip();
                 let port = data.player.get_port();
@@ -381,6 +397,7 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
             let Ok(mut data) = event.get_player_respawn() else {
                 return;
             };
+            identity::forget(from_wit_uuid(data.player.get_id()));
             let proto_data = Data::PlayerRespawn(PlayerRespawnEvent {
                 player_uuid: wit_player_proto_uuid(&data.player),
                 previous_world_uuid: wit_world_proto_uuid(&data.previous_world),
@@ -1107,14 +1124,15 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
                 // further lookup is another host round trip on the packet writer.
                 // A packet the player's own Java pipeline wrote, re-fired by Pumpkin for an
                 // older client: already observed, so it must not enter the pipeline again.
+                let uuid = from_wit_uuid(data.player.get_id());
                 if crate::java::native_callbacks::utils::take_bridge_raw_write(
-                    from_wit_uuid(data.player.get_id()),
+                    uuid,
                     data.packet_id,
                     &data.raw_payload,
                 ) {
                     return;
                 }
-                let meta = PlayerMeta::from_wit(&data.player);
+                let meta = PlayerMeta::of(uuid, &data.player);
                 let _guard = EventPlayerGuard::enter(meta.uuid, &data.player);
                 if let Some(res) = crate::java::jvm::worker::dispatch_packet_direct_result(
                     &meta,
@@ -4333,6 +4351,7 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
             let Ok(mut data) = event.get_player_changed_world() else {
                 return;
             };
+            identity::forget(from_wit_uuid(data.player.get_id()));
             let proto_data = Data::PlayerChangedWorld(PlayerChangedWorldEvent {
                 player_uuid: wit_player_proto_uuid(&data.player),
                 from_world_uuid: wit_world_proto_uuid(&data.from_world),

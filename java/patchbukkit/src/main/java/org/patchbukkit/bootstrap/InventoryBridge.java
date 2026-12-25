@@ -43,7 +43,9 @@ import org.bukkit.entity.Entity;
 import org.bukkit.inventory.meta.Damageable;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.patchbukkit.bridge.BridgeUtils;
+import org.patchbukkit.bridge.InventoryCache;
 import org.patchbukkit.bridge.NativeFastPathFfi;
+import org.patchbukkit.network.VirtualChannelManager;
 import patchbukkit.bridge.NativeBridgeFfi;
 import patchbukkit.itemstack.GetEntityEquipmentResponse;
 import patchbukkit.itemstack.GetPlayerEnderChestResponse;
@@ -329,13 +331,20 @@ public final class InventoryBridge {
         if (player == null) return;
         UUID uuid = player.getUUID();
         if (uuid == null) return;
+        // Pumpkin has no inventory for a player that only exists in Paper, such as an NPC.
+        if (VirtualChannelManager.getInstance().isPaperOnlyPlayer(player)) return;
+
+        Inventory inv = player.getInventory();
+        int tick = MinecraftServer.currentTick;
+        long now = System.nanoTime();
+        if (InventoryCache.isFresh(uuid, inv, tick, now)) return;
+        long stamp = InventoryCache.stamp();
 
         SYNCING.set(true);
         try {
             GetPlayerInventoryResponse res = NativeBridgeFfi.getPlayerInventory(BridgeUtils.convertUuid(uuid));
             if (res == null) return;
 
-            Inventory inv = player.getInventory();
             if (res.getSelectedSlot() >= 0 && res.getSelectedSlot() < 9) {
                 inv.setSelectedSlot(res.getSelectedSlot());
             }
@@ -362,6 +371,7 @@ public final class InventoryBridge {
             if (res.hasOffHand()) {
                 inv.equipment.set(EquipmentSlot.OFFHAND, protoToNms(res.getOffHand()));
             }
+            InventoryCache.store(uuid, inv, tick, now, stamp);
         } catch (Throwable ignored) {
         } finally {
             SYNCING.set(false);

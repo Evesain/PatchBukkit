@@ -174,13 +174,12 @@ public class FfiGenerator {
         sb.append("    }\n\n");
     }
 
-    /** Whether a request can alter what a later read returns. Unknown names count as writes. */
-    private static boolean mayChangeState(String methodName) {
-        for (String prefix : new String[] {"get", "is", "has", "send", "play", "log",
-                "spawnParticle", "stopSound", "registerEvent"}) {
-            if (methodName.startsWith(prefix)) return false;
+    /** Plain reads. Everything else is reported to {@code BridgeWrites}, which knows what it outdates. */
+    private static boolean isRead(String methodName) {
+        for (String prefix : new String[] {"get", "is", "has", "log"}) {
+            if (methodName.startsWith(prefix)) return true;
         }
-        return true;
+        return false;
     }
 
     private static void generateServiceMethod(StringBuilder sb, MethodDescriptorProto method) {
@@ -193,8 +192,9 @@ public class FfiGenerator {
         sb.append("(").append(inputType).append(" request) {\n");
         sb.append("        MethodHandle handle = ").append(handleName).append(";\n");
         sb.append("        if (handle == null) return null;\n");
-        if (mayChangeState(methodName)) {
-            sb.append("        org.patchbukkit.bridge.TickCache.invalidate();\n");
+        boolean write = !isRead(methodName);
+        if (write) {
+            sb.append("        org.patchbukkit.bridge.BridgeWrites.begin(\"").append(methodName).append("\");\n");
         }
         sb.append("        try {\n");
         sb.append("            int serializedSize = request.getSerializedSize();\n");
@@ -226,6 +226,10 @@ public class FfiGenerator {
         sb.append("            throw new RuntimeException(\"Failed to parse response\", e);\n");
         sb.append("        } catch (Throwable t) {\n");
         sb.append("            throw new RuntimeException(\"FFI call failed\", t);\n");
+        if (write) {
+            sb.append("        } finally {\n");
+            sb.append("            org.patchbukkit.bridge.BridgeWrites.end(\"").append(methodName).append("\");\n");
+        }
         sb.append("        }\n");
         sb.append("    }\n\n");
     }

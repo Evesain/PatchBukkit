@@ -48,6 +48,37 @@ public class PatchBukkitEventFactory {
             return handlePlayerPermissionCheck(protoEvent.getPlayerPermissionCheck());
         }
 
+        // Once for listeners to see what the client did, and again because Pumpkin applies the
+        // answer (a cancelled click, say) after this returns.
+        outdateInventories(protoEvent);
+        try {
+            return fireParsedEvent(protoEvent, pluginName);
+        } finally {
+            outdateInventories(protoEvent);
+        }
+    }
+
+    /**
+     * Client-driven inventory changes reach the bridge only as events. Movement cannot change
+     * anyone else's inventory, and the tick and packets are not changes at all.
+     */
+    private static void outdateInventories(Event protoEvent) {
+        switch (protoEvent.getDataCase()) {
+            case SERVER_TICK_START, PACKET_RECEIVED, PACKET_SENT -> {}
+            case PLAYER_MOVE -> {
+                try {
+                    org.patchbukkit.bridge.InventoryCache.invalidate(
+                        java.util.UUID.fromString(protoEvent.getPlayerMove().getPlayerUuid().getValue()));
+                } catch (IllegalArgumentException e) {
+                    org.patchbukkit.bridge.InventoryCache.invalidate();
+                }
+            }
+            default -> org.patchbukkit.bridge.InventoryCache.invalidate();
+        }
+    }
+
+    private static byte[] fireParsedEvent(Event protoEvent, String pluginName) {
+
         boolean isAsyncEvent = switch (protoEvent.getDataCase()) {
             case ASYNC_PLAYER_CHAT, ASYNC_PLAYER_PRE_LOGIN, PLAYER_CHAT -> true;
             default -> false;

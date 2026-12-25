@@ -304,6 +304,7 @@ pub fn ffi_native_bridge_set_operator_impl(request: SetOperatorRequest) -> Optio
         };
         player.set_permission_level(effective);
     }
+    crate::events::identity::forget(target_uuid);
     Some(())
 }
 
